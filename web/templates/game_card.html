@@ -38,7 +38,7 @@
 
     <div class="score-panel">
         <div class="score-row">
-            <a class="score-link" href="{{ game.url }}" target="_blank" title="Открыть на Metacritic">
+            <a class="score-link" href="{{ metacritic_url }}" target="_blank" title="Открыть на Metacritic">
                 <span class="score-label">Metacritic</span>
                 <span class="score-badge {{ metascore_class }}">all metascore: {{ param.all_critic_score if param and param.all_critic_score else 'tbd' }}</span>
                 <span class="score-badge {{ userscore_class }}">all userscore: {{ param.all_user_score if param and param.all_user_score else 'tbd' }}</span>
@@ -62,7 +62,7 @@
             <tbody>
                 <tr>
                     <td class="reviews-icon-col">
-                        <a href="https://www.metacritic.com/game/{{ game.slug }}/user-reviews/" target="_blank" title="Отзывы игроков">👤 игроки</a>
+                        <a href="{{ user_reviews_url }}" target="_blank" title="Отзывы игроков">👤 игроки</a>
                     </td>
                     {% for row in platform_rows %}
                     <td class="summary-cell md-render">{{ row.user_summary or '—' }}</td>
@@ -70,7 +70,7 @@
                 </tr>
                 <tr>
                     <td class="reviews-icon-col">
-                        <a href="https://www.metacritic.com/game/{{ game.slug }}/critic-reviews/" target="_blank" title="Отзывы критиков">🎯 критики</a>
+                        <a href="{{ critic_reviews_url }}" target="_blank" title="Отзывы критиков">🎯 критики</a>
                     </td>
                     {% for row in platform_rows %}
                     <td class="summary-cell md-render">{{ row.critic_summary or '—' }}</td>

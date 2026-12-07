@@ -1,5 +1,6 @@
 fastapi
 uvicorn[standard]
+jinja2
 sqlalchemy==2.0.52
 requests
 beautifulsoup4

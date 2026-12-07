@@ -17,13 +17,13 @@ from src.services.parser_service import ParsedGame, ParserService
 
 
 class ResearcherService:
-    def __init__(self, config: dict, db: Database, mc, rl, pw, ollama, ytdlp) -> None:
+    def __init__(self, config: dict, db: Database, mc, rl, pw, llm, ytdlp) -> None:
         self.config = config
         self.db = db
         self.mc = mc
         self.rl = rl
         self.pw = pw
-        self.ollama = ollama
+        self.llm = llm
         self.ytdlp = ytdlp
         self.parser = ParserService()
         self.last_page = 0
@@ -33,13 +33,13 @@ class ResearcherService:
         list_url = self.config["research"]["list_url"]
         max_pages = self.config["research"]["max_pages"]
         window_start = today - timedelta(days=days_back - 1)
-        root = "/".join(list_url.split("/")[:3])
-        home_url = f"{root}/game/"
+        base_url = self.mc.base_url
+        home_url = f"{base_url}/game/"
         all_games: list[ParsedGame] = []
         try:
             self.rl.activity("\tНачался обход New Release Games")
             home_html = self.mc.get_slow(home_url)
-            carousel = self.parser.parse_new_releases(home_html, root)
+            carousel = self.parser.parse_new_releases(home_html, base_url)
             all_games.extend(carousel)
             self.rl.info(f"new releases carousel: found={len(carousel)}")
         except Exception as exc:
@@ -49,7 +49,7 @@ class ResearcherService:
         while page <= max_pages:
             url = list_url if page == 1 else f"{list_url}?page={page}"
             html = self.mc.get_slow(url)
-            games = self.parser.parse_listing(html, self.mc.base_url)
+            games = self.parser.parse_listing(html, base_url)
             window_games = [g for g in games if window_start <= g.release_date_list <= today]
             self.rl.info(f"page={page} url={url} found_in_window={len(window_games)}")
             all_games.extend(window_games)
@@ -80,7 +80,7 @@ class ResearcherService:
             catalog = self.db.get_all_platforms(session)
         for game in games:
             try:
-                html = self.mc.get_slow(game.url)
+                html = self.mc.get_slow(self.mc.game_url(game.slug))
                 extra = self.parser.parse_game_page(html)
                 data = self.parser.parse_game_scores(html)
                 with self.db.session() as session:
@@ -119,14 +119,14 @@ class ResearcherService:
         if not game_ids:
             return platforms_by_game
         with self.db.session() as session:
-            urls = self.db.get_game_urls(session, game_ids)
+            slugs = self.db.get_game_slugs(session, game_ids)
             titles = self.db.get_game_titles(session, game_ids)
             catalog = self.db.get_all_platforms(session)
         pause = self.config["http"]["pause_between_requests"]
         updated = 0
-        for game_id, url in urls.items():
+        for game_id, slug in slugs.items():
             try:
-                html = self.mc.get_slow(url)
+                html = self.mc.get_slow(self.mc.game_url(slug))
                 data = self.parser.parse_game_scores(html)
                 with self.db.session() as session:
                     self.save_game_param(session, game_id, research_id, data)
@@ -140,7 +140,7 @@ class ResearcherService:
                 self.rl.error(f"fill_game_params game_id={game_id}: {exc}")
             time.sleep(pause)
         self.rl.info(
-            f"fill_game_params finished: research_id={research_id} games={len(urls)} updated={updated}"
+            f"fill_game_params finished: research_id={research_id} games={len(slugs)} updated={updated}"
         )
         return platforms_by_game
 
@@ -238,7 +238,7 @@ class ResearcherService:
             if slug is None:
                 continue
             for review_type in ("user", "critic"):
-                url = f"https://www.metacritic.com/game/{slug}/{review_type}-reviews"
+                url = self.mc.review_url(slug, review_type)
                 try:
                     options = asyncio.run(self.pw.get_platform_options(url))
                 except Exception as exc:
@@ -357,7 +357,7 @@ class ResearcherService:
                 return
             comments_text = "\n".join(f"{c.author}: {c.quote}" for c in batch)
             try:
-                summary = self.ollama.summarize(
+                summary = self.llm.summarize(
                     prompt_name,
                     titles.get(game_id, ""),
                     descriptions.get(game_id, ""),
@@ -460,7 +460,7 @@ class ResearcherService:
                 time.sleep(pause)
             title = titles.get(game_id, "")
             try:
-                query = self.ollama.summarize("letsplay_search.txt", title, "", "")
+                query = self.llm.summarize("letsplay_search.txt", title, "", "")
                 query = query.strip().strip('"').strip("'")
                 if not query:
                     raise RuntimeError("LLM вернула пустой поисковый запрос")
@@ -483,7 +483,7 @@ class ResearcherService:
                     f"{v['video_id']}|{v['title']}|{v['channel']}|{v['views']}|{v['upload_date']}"
                     for v in fresh
                 )
-                picked_id = self.ollama.summarize("letsplay_pick.txt", title, "", videos_text,
+                picked_id = self.llm.summarize("letsplay_pick.txt", title, "", videos_text,
                                                    extra={"videos": videos_text})
                 picked_id = picked_id.strip().strip('"').strip("'")
                 m = re.search(r"[A-Za-z0-9_-]{11}", picked_id)
@@ -583,7 +583,7 @@ class ResearcherService:
                 if not letsplay.transcript:
                     raise RuntimeError("нет субтитров")
                 title = titles.get(letsplay.game_id, "")
-                summary = self.ollama.summarize("letsplay_summary.txt", title,
+                summary = self.llm.summarize("letsplay_summary.txt", title,
                                                 "", letsplay.transcript,
                                                 extra={"transcript": letsplay.transcript})
                 if len(summary) < min_len:

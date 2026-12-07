@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta, timezone
 
+from src.clients.metacritic import MetacriticClient
 from src.models import Analysis, Comment, Game, GameParam, Platform, PlatformRelation, Research
-from tests.conftest import FIXTURES
+from src.services.researcher_service import ResearcherService
+from tests.conftest import FIXTURES, FakeMc
 
 
 def _add_game(db, slug="game-1", title="Game 1") -> int:
@@ -185,7 +187,7 @@ def test_analyze_comments_empty_batch(service, db):
         rows = session.query(Analysis).all()
         assert len(rows) == 2
         assert all(r.summary == "Комментариев не найдено" for r in rows)
-    assert service.ollama.calls == []
+    assert service.llm.calls == []
 
 
 def test_analyze_comments_llm_error(service, db):
@@ -193,7 +195,7 @@ def test_analyze_comments_llm_error(service, db):
     gid = _add_game(db)
     pid = _add_platform(db)
     _add_comment(db, gid, pid, "great game")
-    service.ollama.fail = True
+    service.llm.fail = True
     processed, errors = service.analyze_comments([gid], 1)
     assert processed == 2
     assert errors == 1
@@ -239,14 +241,14 @@ def test_find_letsplays_llm_lye(service, db):
     with db.session() as session:
         session.add(GameParam(game_id=gid, research_id=1, update_date=datetime.now(timezone.utc)))
         session.commit()
-    original = service.ollama.summarize
+    original = service.llm.summarize
 
     def fake_summarize(prompt_name, *args, **kwargs):
         if prompt_name == "letsplay_pick.txt":
             return "wrong-id"
         return original(prompt_name, *args, **kwargs)
 
-    service.ollama.summarize = fake_summarize
+    service.llm.summarize = fake_summarize
     found, errors = service.find_letsplays([gid], 1)
     assert found == 0
     assert errors == 1
@@ -420,3 +422,48 @@ def test_save_letsplay_errors_not_deduped(service, db):
         rows = session.query(Letsplay).all()
         assert len(rows) == 2  # обе ошибки сохранены, несмотря на одинаковый video_id
         assert all(r.status.startswith("llm_not_find") for r in rows)
+
+
+def _config_with_url(config: dict, list_url: str) -> dict:
+    return {**config, "research": {**config["research"], "list_url": list_url}}
+
+
+def test_collect_comments_uses_configured_domain(config, db, logger, pw, llm, ytdlp):
+    """Проверяет: Playwright ходит на домен из research.list_url, а не на захардкоженный."""
+    mirror_config = _config_with_url(
+        config, "https://mirror.example/browse/game/all/all/all-time/new/"
+    )
+    gid = _add_game(db, slug="mirror-game", title="Mirror Game")
+    pid = _add_platform(db, "PC")
+    with db.session() as session:
+        session.add(PlatformRelation(game_id=gid, platform_id=pid))
+        session.commit()
+    mc = MetacriticClient(mirror_config, logger)
+    service = ResearcherService(mirror_config, db, mc, logger, pw, llm, ytdlp)
+
+    service.collect_comments([gid], 1)
+
+    assert set(pw.calls) == {
+        "https://mirror.example/game/mirror-game/user-reviews/",
+        "https://mirror.example/game/mirror-game/critic-reviews/",
+    }
+
+
+def test_fill_game_params_uses_configured_domain(config, db, logger, pw, llm, ytdlp):
+    """Проверяет: обход существующей игры игнорирует старый game.url и берёт текущий домен."""
+    mirror_config = _config_with_url(
+        config, "https://mirror.example/browse/game/all/all/all-time/new/"
+    )
+    gid = _add_game(db, slug="mirror-game", title="Mirror Game")
+    with db.session() as session:
+        game = session.get(Game, gid)
+        game.url = "https://old.example/game/mirror-game/"
+        session.commit()
+    mc = MetacriticClient(mirror_config, logger)
+    fake = FakeMc()
+    mc.get_slow = fake.get_slow
+    service = ResearcherService(mirror_config, db, mc, logger, pw, llm, ytdlp)
+
+    service.fill_game_params([gid], 1)
+
+    assert fake.calls == ["https://mirror.example/game/mirror-game/"]

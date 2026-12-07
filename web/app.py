@@ -310,6 +310,10 @@ def game_card(request: Request, game_id: int):
         if param and param.letsplay_id:
             letsplay = session.get(Letsplay, param.letsplay_id)
 
+        metacritic_url = site.mc.game_url(game.slug)
+        user_reviews_url = site.mc.review_url(game.slug, "user")
+        critic_reviews_url = site.mc.review_url(game.slug, "critic")
+
     return templates.TemplateResponse(
         request, "game_card.html",
         {
@@ -320,6 +324,9 @@ def game_card(request: Request, game_id: int):
             "comments_count": comments_count,
             "related_ids": related_ids,
             "letsplay": letsplay,
+            "metacritic_url": metacritic_url,
+            "user_reviews_url": user_reviews_url,
+            "critic_reviews_url": critic_reviews_url,
             "metascore_class": _score_class(param.all_critic_score if param else None, "meta"),
             "userscore_class": _score_class(param.all_user_score if param else None, "user"),
         },
@@ -328,17 +335,14 @@ def game_card(request: Request, game_id: int):
 
 @app.get("/settings", response_class=HTMLResponse)
 def settings_page(request: Request):
-    """Настройки: LLM, ресерч игр, ресерч летсплеев + логи (шаг 14)."""
+    """Настройки: ресерч игр, ресерч летсплеев + логи (шаг 14)."""
     config = _load_config()
-    llm = config.get("llm", {})
     research = config.get("research", {})
     analyze = config.get("analyze", {})
     letsplay = config.get("letsplay", {})
     return templates.TemplateResponse(
         request, "settings.html",
         {
-            "api_key": llm.get("api_key", ""),
-            "model": llm.get("model", ""),
             "days_back": research.get("days_back", 1),
             "analyze_limit": analyze.get("limit", 100),
             "letsplay_months": max(1, round((letsplay.get("max_age_days", 30) or 30) / 30)),
@@ -354,6 +358,27 @@ def api_settings():
         "days_back": config.get("research", {}).get("days_back", 1),
         "last_research_at": _get_last_research_at(),
     })
+
+
+@app.post("/api/settings")
+def api_save_settings(payload: dict):
+    """Сохраняет настройки ресерчей; LLM-ключ и модель не трогает."""
+    days_back = int(payload.get("days_back") or 1)
+    analyze_limit = int(payload.get("analyze_limit") or 100)
+    letsplay_months = int(payload.get("letsplay_months") or 1)
+
+    config = _load_config()
+    config.setdefault("research", {})["days_back"] = days_back
+    config.setdefault("analyze", {})["limit"] = analyze_limit
+    config.setdefault("letsplay", {})["max_age_days"] = letsplay_months * 30
+    _save_config(config)
+
+    site = _get_site()
+    site.config.setdefault("research", {})["days_back"] = days_back
+    site.config.setdefault("analyze", {})["limit"] = analyze_limit
+    site.config.setdefault("letsplay", {})["max_age_days"] = letsplay_months * 30
+
+    return JSONResponse({"status": "ok", "message": "Настройки сохранены"})
 
 
 def _get_last_research_at() -> str | None:
@@ -565,47 +590,22 @@ def _scheduled_run() -> None:
     threading.Thread(target=_run_all_steps, args=("по расписанию",), daemon=True).start()
 
 
-@app.post("/api/ollama/check")
-def api_ollama_check(payload: dict):
-    """Сохранить настройки в config и проверить подключение к Ollama (шаг 14)."""
-    api_key = (payload.get("api_key") or "").strip()
-    model = (payload.get("model") or "").strip()
-    days_back = int(payload.get("days_back") or 1)
-    analyze_limit = int(payload.get("analyze_limit") or 100)
-    letsplay_months = int(payload.get("letsplay_months") or 1)
-
-    config = _load_config()
-    config.setdefault("llm", {})["api_key"] = api_key
-    config["llm"]["model"] = model
-    config.setdefault("research", {})["days_back"] = days_back
-    config.setdefault("analyze", {})["limit"] = analyze_limit
-    config.setdefault("letsplay", {})["max_age_days"] = letsplay_months * 30
-    _save_config(config)
-
+@app.get("/api/llm/check")
+def api_llm_check():
+    """Проверка соединения с LLM и эмбеддингами без изменения конфига."""
     site = _get_site()
-    site.ollama.api_key = api_key or None
-    site.ollama.model = model or config["llm"].get("default_model")
-    site.config["research"]["days_back"] = days_back
-    site.config["analyze"]["limit"] = analyze_limit
-    site.config["letsplay"]["max_age_days"] = letsplay_months * 30
-
-    key_source = "config" if api_key else "env"
-    model_source = "config" if model else "default"
-
+    llm_ok, llm_error = site.llm.ping_detailed()
+    embedding_ok, embedding_error = site.embedding.ping_detailed()
     checks = [
-        {"name": "Конфигурация metascore перечитана", "ok": True, "message": ""},
-        {"name": "Конфигурация youtube перечитана", "ok": True, "message": ""},
+        {"name": f"LLM: {site.llm.model}", "ok": llm_ok, "message": llm_error},
+        {"name": f"Embeddings: {site.embedding.model}", "ok": embedding_ok, "message": embedding_error},
     ]
-    try:
-        pinged_model = site.ollama.ping()
-        checks.insert(0, {"name": f"Пинг ollama ({key_source} key) {pinged_model}",
-                          "ok": True, "message": "успешен"})
-        return JSONResponse({"status": "ok", "message": "Настройки сохранены", "checks": checks})
-    except Exception as exc:
-        checks.insert(0, {"name": f"Пинг ollama ({key_source} key) {site.ollama.model}",
-                          "ok": False, "message": str(exc)})
-        return JSONResponse({"status": "error", "message": "Настройки сохранены, но пинг не удался",
-                             "checks": checks})
+    status = "ok" if llm_ok and embedding_ok else "error"
+    message = "Все соединения доступны" if status == "ok" else "Есть ошибки подключения"
+    return JSONResponse(
+        {"status": status, "message": message, "checks": checks},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/games")

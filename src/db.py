@@ -61,15 +61,6 @@ class Database:
         ).scalar_one_or_none()
 
     @staticmethod
-    def get_game_urls(session: Session, game_ids: list[int]) -> dict[int, str]:
-        if not game_ids:
-            return {}
-        rows = session.execute(
-            select(Game.id, Game.url).where(Game.id.in_(game_ids))
-        ).all()
-        return {game_id: url for game_id, url in rows}
-
-    @staticmethod
     def get_game_param(session: Session, game_id: int) -> GameParam | None:
         return session.execute(
             select(GameParam).where(GameParam.game_id == game_id)

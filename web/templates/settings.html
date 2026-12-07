@@ -5,18 +5,6 @@
     <div class="config-panel">
         <h2>Конфигурация</h2>
 
-        <div class="config-section config-llm">
-            <h3>Настройки LLM</h3>
-            <div class="config-row">
-                <input type="password" id="ollama-key" value="{{ api_key }}"
-                       placeholder="API ключ OLLAMA. По умолчанию используется системный ключ из переменной окружения OLLAMA_API_KEY. Впиши свой, чтобы изменить.">
-            </div>
-            <div class="config-row">
-                <input type="text" id="ollama-model" value="{{ model }}"
-                       placeholder="Название LLM модели. По умолчанию используется deepseek-v4-flash:0731. Впиши свою, чтобы изменить.">
-            </div>
-        </div>
-
         <div class="config-grid">
             <div class="config-section">
                 <h3>Ресерч игр на Metacritic</h3>
@@ -41,7 +29,8 @@
         </div>
 
         <div class="config-row">
-            <button id="save-key-btn">Сохранить и проверить</button>
+            <button type="button" id="save-settings-btn">Сохранить</button>
+            <button type="button" id="check-llm-btn">Проверить соединение</button>
         </div>
     </div>
 
@@ -58,7 +47,7 @@
 
 <div class="modal-overlay" id="check-modal">
     <div class="modal-box">
-        <h3>Результат проверки</h3>
+        <h3 id="check-modal-title">Результат</h3>
         <div id="check-modal-list"></div>
         <button id="check-modal-close">Закрыть</button>
     </div>

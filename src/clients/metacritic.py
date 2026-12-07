@@ -1,18 +1,29 @@
 from __future__ import annotations
 
 import time
+from urllib.parse import urlsplit
 
 import requests
 
 
 class MetacriticClient:
     def __init__(self, config: dict, logger) -> None:
-        self.base_url = config["research"]["list_url"].rsplit("/", 3)[0]
+        list_url = config["research"]["list_url"].strip()
+        parts = urlsplit(list_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError(f"invalid research.list_url: {list_url!r}")
+        self.base_url = f"{parts.scheme}://{parts.netloc}"
         self.timeout = config["http"]["timeout"]
         self.pause = config["http"]["pause_between_requests"]
         self.retries = config["http"]["retries"]
         self.user_agent = config["http"]["user_agent"]
         self.logger = logger
+
+    def game_url(self, slug: str) -> str:
+        return f"{self.base_url}/game/{slug}/"
+
+    def review_url(self, slug: str, review_type: str) -> str:
+        return f"{self.base_url}/game/{slug}/{review_type}-reviews/"
 
     def get_slow(self, url: str) -> str:
         headers = {

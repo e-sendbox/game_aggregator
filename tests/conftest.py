@@ -24,7 +24,29 @@ def config() -> dict:
         "comments": {"limit": 20},
         "analyze": {"limit": 100, "workers": 2, "prompt": "analyze_batch.txt"},
         "letsplay": {"search_limit": 5, "max_age_days": 30, "summary_min_len": 200, "timeout": 5},
-        "llm": {"base_url": "http://test", "model": "test-model", "timeout": 5, "prompts_dir": "prompts"},
+        "llm": {
+            "provider": "opencode_go",
+            "timeout": 5,
+            "prompts_dir": "prompts",
+            "opencode_go": {
+                "base_url": "https://zen.test/v1",
+                "model": "test-model",
+                "temperature": 0.1,
+                "api_key_env": "ZEN_API_KEY",
+            },
+        },
+        "embedding": {
+            "provider": "jina",
+            "timeout": 5,
+            "jina": {
+                "base_url": "https://jina.test/v1",
+                "model": "test-embedding",
+                "dimensions": 768,
+                "api_key_env": "JINA_API_KEY",
+                "task_passage": "retrieval.passage",
+                "task_query": "retrieval.query",
+            },
+        },
         "logging": {"dir": "logs", "access_file": "access.log", "error_file": "error.log"},
     }
 
@@ -71,6 +93,12 @@ class FakeMc:
         self.base_url = "https://www.metacritic.com"
         self.calls: list[str] = []
 
+    def game_url(self, slug: str) -> str:
+        return f"{self.base_url}/game/{slug}/"
+
+    def review_url(self, slug: str, review_type: str) -> str:
+        return f"{self.base_url}/game/{slug}/{review_type}-reviews/"
+
     def get_slow(self, url: str) -> str:
         self.calls.append(url)
         if url.endswith("/game/"):
@@ -113,7 +141,7 @@ def pw() -> FakePw:
     return FakePw()
 
 
-class FakeOllama:
+class FakeLLM:
     """Заглушка LLM-клиента: возвращает ответы по имени промпта или ошибку."""
 
     def __init__(self) -> None:
@@ -142,9 +170,9 @@ class FakeOllama:
 
 
 @pytest.fixture
-def ollama() -> FakeOllama:
+def llm() -> FakeLLM:
     """Заглушка LLM-клиента."""
-    return FakeOllama()
+    return FakeLLM()
 
 
 class FakeYtDlp:
@@ -187,9 +215,9 @@ def ytdlp() -> FakeYtDlp:
 
 
 @pytest.fixture
-def service(config, db, mc, logger, pw, ollama, ytdlp) -> ResearcherService:
+def service(config, db, mc, logger, pw, llm, ytdlp) -> ResearcherService:
     """ResearcherService с заглушками вместо сети."""
-    return ResearcherService(config, db, mc, logger, pw, ollama, ytdlp)
+    return ResearcherService(config, db, mc, logger, pw, llm, ytdlp)
 
 
 @pytest.fixture

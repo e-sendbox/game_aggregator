@@ -561,22 +561,18 @@ function loadLogs(tab, manual) {
         });
 }
 
-// ===== Настройки: LLM + ресерчи + логи (шаг 14) =====
+// ===== Настройки: ресерчи + логи (шаг 14) =====
 document.addEventListener('DOMContentLoaded', function () {
-    const saveBtn = document.getElementById('save-key-btn');
+    const saveBtn = document.getElementById('save-settings-btn');
     if (saveBtn) {
         saveBtn.addEventListener('click', function () {
-            const apiKey = document.getElementById('ollama-key').value;
-            const model = document.getElementById('ollama-model').value;
             const daysBack = document.getElementById('days-back').value;
             const analyzeLimit = document.getElementById('analyze-limit').value;
             const letsplayMonths = document.getElementById('letsplay-months').value;
-            fetch('/api/ollama/check', {
+            fetch('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    api_key: apiKey,
-                    model: model,
                     days_back: daysBack,
                     analyze_limit: analyzeLimit,
                     letsplay_months: letsplayMonths,
@@ -584,7 +580,31 @@ document.addEventListener('DOMContentLoaded', function () {
             })
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
-                    showCheckModal(data.checks || [], data.status, data.message);
+                    showCheckModal(data.checks || [], data.status, data.message, 'Результат сохранения');
+                })
+                .catch(function () {
+                    showCheckModal([], 'error', 'Не удалось сохранить настройки', 'Результат сохранения');
+                });
+        });
+    }
+
+    const checkBtn = document.getElementById('check-llm-btn');
+    if (checkBtn) {
+        checkBtn.addEventListener('click', function () {
+            const originalText = checkBtn.textContent;
+            checkBtn.disabled = true;
+            checkBtn.textContent = 'Проверка...';
+            fetch('/api/llm/check')
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    showCheckModal(data.checks || [], data.status, data.message, 'Проверка соединения');
+                })
+                .catch(function () {
+                    showCheckModal([], 'error', 'Не удалось проверить соединение', 'Проверка соединения');
+                })
+                .finally(function () {
+                    checkBtn.disabled = false;
+                    checkBtn.textContent = originalText;
                 });
         });
     }
@@ -621,8 +641,10 @@ document.addEventListener('DOMContentLoaded', function () {
             if (e.target === modal) modal.classList.remove('open');
         });
     }
-    function showCheckModal(checks, status, message) {
+    function showCheckModal(checks, status, message, title) {
         if (!modal) return;
+        const titleEl = document.getElementById('check-modal-title');
+        if (titleEl) titleEl.textContent = title || 'Результат';
         const list = document.getElementById('check-modal-list');
         list.innerHTML = '';
         checks.forEach(function (check) {
@@ -639,7 +661,7 @@ document.addEventListener('DOMContentLoaded', function () {
         });
         const summary = document.createElement('div');
         summary.className = 'check-summary ' + (status === 'ok' ? 'ok' : 'fail');
-        summary.textContent = message || (status === 'ok' ? 'Настройки сохранены' : 'Ошибка сохранения');
+        summary.textContent = message || (status === 'ok' ? 'Готово' : 'Ошибка');
         list.appendChild(summary);
         modal.classList.add('open');
     }

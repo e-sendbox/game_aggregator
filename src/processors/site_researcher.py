@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 import yaml
 from sqlalchemy.orm import Session
 
+from src.clients.llm_client import create_embedding_client, create_llm_client
 from src.clients.metacritic import MetacriticClient
-from src.clients.ollama import OllamaClient
 from src.clients.playwright_client import PlaywrightClient
 from src.clients.ytdlp import YtDlpClient
 from src.db import Database
@@ -30,9 +30,10 @@ class SiteResearcher:
         )
         self.mc = MetacriticClient(config, self.rl)
         self.pw = PlaywrightClient(config, self.rl)
-        self.ollama = OllamaClient(config, self.rl)
+        self.llm = create_llm_client(config, self.rl)
+        self.embedding = create_embedding_client(config, self.rl)
         self.ytdlp = YtDlpClient(config, self.rl)
-        self.service = ResearcherService(config, self.db, self.mc, self.rl, self.pw, self.ollama, self.ytdlp)
+        self.service = ResearcherService(config, self.db, self.mc, self.rl, self.pw, self.llm, self.ytdlp)
 
     def research_new_game(self, trigger: str = "принудительно") -> None:
         """Шаг 1 (+ вложенный шаг 3): обход листинга, добавление новых игр, скоры и платформы."""

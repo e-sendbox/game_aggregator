@@ -1,8 +1,10 @@
 # Конфигурация Metacritic Research
-# Скопируй в config.yaml (config.yaml игнорируется git — в нём может храниться ключ Ollama).
+# Скопируй в config.yaml (config.yaml игнорируется git).
+# Ключи в конфиг не пишутся: они берутся из переменных окружения,
+# имена переменных задаются в llm.*.api_key_env / embedding.*.api_key_env.
 
 research:
-  list_url: https://www.metacritic.com/browse/game/all/all/all-time/new/  # листинг новых игр
+  list_url: https://www.metacritic.com/browse/game/all/all/all-time/new/  # листинг; домен из URL используется для карточек и отзывов
   max_pages: 10   # страховка от бесконечного цикла
   days_back: 1    # окно выборки: 1 = сегодня, 2 = вчера+сегодня, 3 = позавчера+вчера+сегодня
 
@@ -32,12 +34,25 @@ letsplay:
   pause_between_requests: 5  # пауза между играми при обходе летсплеев (сек)
 
 llm:
-  base_url: https://ollama.com
-  model: ''                    # пусто → используется default_model
-  default_model: deepseek-v4-flash:0731
+  provider: opencode_go
   timeout: 120
   prompts_dir: prompts
-  api_key: ''                  # ключ Ollama; пусто → OLLAMA_API_KEY из env
+  opencode_go:
+    base_url: https://opencode.ai/zen/go/v1
+    model: deepseek-v4.1-flash
+    temperature: 0.1
+    api_key_env: ZEN_API_KEY   # значение берётся из окружения
+
+embedding:
+  provider: jina
+  timeout: 300
+  jina:
+    base_url: https://api.jina.ai/v1
+    model: jina-embeddings-v5-text-small
+    dimensions: 768
+    api_key_env: JINA_API_KEY   # значение берётся из окружения
+    task_passage: retrieval.passage
+    task_query: retrieval.query
 
 web:
   host: 0.0.0.0
