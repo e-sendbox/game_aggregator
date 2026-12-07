@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from tests.conftest import FIXTURES
+from tests.agent.conftest import FIXTURES
 
 
 def test_parse_listing_returns_cards(parser):

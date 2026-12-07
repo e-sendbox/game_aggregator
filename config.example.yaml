@@ -33,6 +33,19 @@ letsplay:
   timeout: 120             # таймаут yt-dlp (сек)
   pause_between_requests: 5  # пауза между играми при обходе летсплеев (сек)
 
+broker:
+  enabled: false           # этап 1: Redpanda установлена, телеметрия ещё не пишется
+  bootstrap_servers: localhost:19092   # external listener из docker-compose.yml
+  client_id: metacritic-research
+  consumer_group: metacritic-live-log
+  topics:
+    runs: telemetry.runs
+    game_cards: telemetry.game_cards
+    comments: telemetry.comments
+    analyses: telemetry.analyses
+    letsplays: telemetry.letsplays
+    errors: telemetry.errors
+
 llm:
   provider: opencode_go
   timeout: 120
@@ -63,6 +76,7 @@ logging:
   access_file: access.log
   error_file: error.log
   activity_file: activity.log
+  activity_to_file: true   # этап 2 переключит на false (activity → Kafka/SSE)
 
 schedule:
   enabled: true

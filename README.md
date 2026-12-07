@@ -25,7 +25,7 @@ Wibe-code проект: [листинг разработки](https://github.com
 
 ### Инструкция установки
 
-Требования: Python 3.10+, доступ к интернету (Metacritic, YouTube, OpenCode Zen Go, Jina AI), ключи `ZEN_API_KEY` и `JINA_API_KEY` в окружении.
+Требования: Python 3.10+, доступ к интернету (Metacritic, YouTube, OpenCode Zen Go, Jina AI), ключи `ZEN_API_KEY` и `JINA_API_KEY` в окружении. Для локального брокера телеметрии — Docker Desktop с Docker Compose v2.
 
 ```bash
 # 1. Клонировать проект и перейти в папку
@@ -43,15 +43,30 @@ cp config.example.yaml config.yaml
 # 5. Накатить схему базы данных (идемпотентно — безопасно вызывать повторно)
 python setup_db.py
 
-# 6. Настроить окружение:
+# 6. (Опционально) Поднять локальный Redpanda для телеметрии.
+#    На этапе 1 брокер установлен и создаёт топики, но приложение телеметрию ещё не пишет
+#    (broker.enabled: false). Подробности — infra/brocker/README.md.
+docker compose up -d --build
+# Redpanda Console (по требованию): docker compose --profile console up -d
+
+# 7. Настроить окружение:
 #    - export ZEN_API_KEY=...   # ключ LLM (OpenCode Zen Go)
 #    - export JINA_API_KEY=...  # ключ эмбеддингов Jina
 
-# 7. Запустить
+# 8. Запустить
 python main.py
 ```
 
 Сервис поднимется на `http://localhost:8000` (порт и хост в `config.yaml` → `web`).
+
+Брокер телеметрии слушает хост на `localhost:19092` (Kafka API), Admin API — `localhost:9644`,
+Console — `http://localhost:8080` (только при запуске с profile `console`). Kafka CLI доступен
+в отдельном контейнере `kafka-cli` под профилем `tools`:
+`docker compose --profile tools up -d kafka-cli`, затем команды вида
+`docker compose exec kafka-cli /opt/kafka/bin/kafka-topics.sh --bootstrap-server redpanda:9092 --list`.
+Остановка: `docker compose down`; если Console или Kafka CLI запускались с профилем —
+`docker compose --profile console --profile tools down` или `docker compose stop console kafka-cli`.
+Полный сброс демо-данных: `docker compose down -v`.
 
 ### Архитектура
 
@@ -67,6 +82,7 @@ python main.py
 | YouTube | yt-dlp (поиск, проверка роликов, авто-субтитры) |
 | Расписание | собственный крон-парсер (5 полей), фоновый поток в приложении |
 | Реал-тайм уведомления | Server-Sent Events (SSE): блокировка кнопок, бейджи колокольчиков, финальный refetch логов |
+| Брокер телеметрии (этап 1) | Redpanda в Docker Compose: 6 топиков, 2 партиции, RF=1; `broker.enabled: false` — приложение пока работает без неё |
 
 ### Структура проекта
 
@@ -74,11 +90,19 @@ python main.py
 Gtest/
 ├── main.py                  — точка входа: запуск веб-приложения (uvicorn)
 ├── setup_db.py              — накатка схемы БД при установке (идемпотентно)
+├── docker-compose.yml       — Redpanda (custom image + post_start) + Console/Kafka CLI профили
 ├── config.yaml              — локальная конфигурация (игнорируется git)
 ├── config.example.yaml      — шаблон конфига для клонирующих репозиторий
 ├── requirements.txt         — зависимости Python
+├── pytest.ini               — конфиг pytest: testpaths и pythonpath
+├── infra/
+│   └── brocker/
+│       ├── Dockerfile       — тонкий образ Redpanda со скриптом инициализации
+│       ├── init-topics.sh   — создание топиков после старта брокера (post_start)
+│       └── README.md        — локальный Redpanda: запуск, порты, топики, сброс
 ├── plan/
-│   └── DevPlan.md           — полный план разработки (шаги 0–18, критерии успеха)
+│   ├── DevPlan.md           — полный план разработки (шаги 0–18, критерии успеха)
+│   └── DevPlan2.md          — план телеметрии Redpanda (3 этапа)
 ├── prompts/
 │   ├── analyze_batch.txt    — промпт LLM-анализа отзывов
 │   ├── letsplay_search.txt  — промпт: сформировать поисковый запрос YouTube
@@ -100,8 +124,10 @@ Gtest/
 │   │   └── scheduler.py      — cron-парсер и фоновый планировщик
 │   ├── db.py                 — методы доступа к БД
 │   └── models.py             — SQLAlchemy-модели
-├── tests/                    — pytest: парсеры, БД, сервисы, критерии шагов, scheduler
-│   └── fixtures/             — реальные HTML-файлы для тестов
+├── tests/
+│   ├── agent/                — pytest приложения: парсеры, БД, сервисы, критерии, scheduler
+│   │   └── fixtures/         — реальные HTML-файлы для тестов
+│   └── brocker/              — тесты инфраструктуры брокера (зарезервировано)
 ├── web/
 │   ├── app.py                — FastAPI: роуты, SSE, управление процессами
 │   ├── templates/            — Jinja2: base, games_list, game_card, settings

@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from src.clients.metacritic import MetacriticClient
 from src.models import Analysis, Comment, Game, GameParam, Platform, PlatformRelation, Research
 from src.services.researcher_service import ResearcherService
-from tests.conftest import FIXTURES, FakeMc
+from tests.agent.conftest import FIXTURES, FakeMc
 
 
 def _add_game(db, slug="game-1", title="Game 1") -> int:
