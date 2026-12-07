@@ -277,6 +277,30 @@ def test_summarize_letsplays(service, db):
         assert lp.summary and len(lp.summary) >= 200
 
 
+def test_find_letsplays_stale_video_rejected(service, db):
+    """Проверяет: ролик старше окна max_age_days отбраковывается (llm_not_find)."""
+    gid = _add_game(db, title="Elden Ring")
+    with db.session() as session:
+        session.add(GameParam(game_id=gid, research_id=1, update_date=datetime.now(timezone.utc)))
+        session.commit()
+    stale = (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y%m%d")
+    original_search = service.ytdlp.search
+
+    def fake_search(query, limit):
+        return [dict(v, upload_date=stale) for v in original_search(query, limit)]
+
+    service.ytdlp.search = fake_search
+    found, errors = service.find_letsplays([gid], 1)
+    assert found == 0
+    assert errors == 1
+    with db.session() as session:
+        from src.models import Letsplay
+        lp = session.query(Letsplay).first()
+        assert lp.status.startswith("llm_not_find")
+        assert "нет свежих роликов" in lp.status
+        assert lp.summary is None
+
+
 def _seed_research_with_pool(db, pool_ids, research_id=1) -> None:
     """Хелпер: создаёт ресерч с заданным пулом актуализации."""
     with db.session() as session:

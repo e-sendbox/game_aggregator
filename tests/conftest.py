@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -180,6 +181,8 @@ class FakeYtDlp:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        # вчерашняя дата — заведомо в окне letsplay.max_age_days (не зависит от календаря)
+        self.upload_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
 
     def search(self, query: str, limit: int) -> list[dict]:
         self.calls.append(f"search:{query}")
@@ -188,7 +191,7 @@ class FakeYtDlp:
             "title": "Elden Ring Letsplay",
             "channel": "TestChannel",
             "views": 1000,
-            "upload_date": "20260801",
+            "upload_date": self.upload_date,
             "url": "https://www.youtube.com/watch?v=abc123",
         }]
 
@@ -199,7 +202,7 @@ class FakeYtDlp:
             "title": "Elden Ring Letsplay",
             "channel": "TestChannel",
             "views": 1000,
-            "upload_date": "20260801",
+            "upload_date": self.upload_date,
             "url": f"https://www.youtube.com/watch?v={video_id}",
         }
 
