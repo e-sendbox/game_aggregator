@@ -11,6 +11,7 @@ __pycache__/
 
 # Локальный конфиг: может содержать ключ Ollama (вводится через веб-настройки)
 config.yaml
+opencode.json
 
 # Локальная копия Kafka CLI: используем официальный образ apache/kafka в kafka-cli
 infra/brocker/kafka/
