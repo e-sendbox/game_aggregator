@@ -37,8 +37,10 @@ pip install -r requirements.txt
 # 3. Установить браузер для Playwright (сбор отзывов)
 python -m playwright install chromium
 
-# 4. Создать локальный конфиг из примера (config.yaml игнорируется git)
+# 4. Создать локальные конфиги из примеров (оба игнорируются git)
 cp config.example.yaml config.yaml
+cp .env.example .env
+#    в .env задать свои REDPANDA_*_PASSWORD: они нужны брокеру
 
 # 5. Накатить схему базы данных (идемпотентно — безопасно вызывать повторно)
 python setup_db.py
@@ -62,8 +64,8 @@ python main.py
 Брокер телеметрии слушает хост на `localhost:19092` (Kafka API), Admin API — `localhost:9644`,
 Console — `http://localhost:8080` (только при запуске с profile `console`). Kafka CLI доступен
 в отдельном контейнере `kafka-cli` под профилем `tools`:
-`docker compose --profile tools up -d kafka-cli`, затем команды вида
-`docker compose exec kafka-cli /opt/kafka/bin/kafka-topics.sh --bootstrap-server redpanda:9092 --list`.
+`docker compose --profile tools up -d kafka-cli`, затем команды с
+`--command-config /tmp/client.properties` (файл создаётся по инструкции `infra/brocker/README.md`).
 Остановка: `docker compose down`; если Console или Kafka CLI запускались с профилем —
 `docker compose --profile console --profile tools down` или `docker compose stop console kafka-cli`.
 Полный сброс демо-данных: `docker compose down -v`.

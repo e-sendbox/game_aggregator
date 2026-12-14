@@ -1,9 +1,9 @@
 # Redpanda: локальный брокер телеметрии
 
 Вспомогательные артефакты брокера живут здесь. Сам `docker-compose.yml` — в корне проекта.
-Здесь лежат `Dockerfile` и `init-topics.sh`: тонкий образ на базе Redpanda, который при старте
-через `post_start`-hook приводит кластер к нужному состоянию (создаёт топики). Отдельного
-one-shot контейнера для этого нет; host-скрипты и JRE не нужны.
+Здесь лежат `Dockerfile`, `init-auth.sh` и `init-topics.sh`: тонкий образ на базе Redpanda, который при старте
+через `post_start`-hook приводит кластер к нужному состоянию: создаёт SASL-пользователей, ACL и топики.
+Отдельного one-shot контейнера для этого нет; host-скрипты и JRE не нужны.
 
 ## Требования
 
@@ -11,25 +11,48 @@ one-shot контейнера для этого нет; host-скрипты и J
 - Свободная память: брокеру выделено ~1 ГБ; Console по умолчанию выключена.
 - Свободные порты `19092`, `9644`, `8080` (или переопредели их через env).
 
+## Пароли
+
+SASL-пароли живут в `.env` в корне проекта. Скопируй шаблон и задай свои значения:
+
+```bash
+cp .env.example .env
+# отредактируй .env: REDPANDA_ADMIN_PASSWORD, REDPANDA_PRODUCER_PASSWORD,
+# REDPANDA_CONSUMER_PASSWORD
+```
+
+`.env` игнорируется git. `docker compose` читает его автоматически.
+
+Для ручных команд `rpk` загрузи переменные в текущий shell:
+
+```bash
+set -a; source .env; set +a
+```
+
 ## Быстрый старт
 
 ```bash
-# Redpanda: собирает образ и создаёт топики через post_start
+# Redpanda: собирает образ и создаёт пользователей, ACL и топики через post_start
 docker compose up -d --build
 
 # Проверка
 docker compose ps
 docker compose exec -T redpanda rpk cluster health
-docker compose exec -T redpanda rpk topic list
+docker compose exec -T redpanda rpk security user list
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  acl list
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic list
 
 # Console (опционально, профиль console)
 docker compose --profile console up -d
 # http://localhost:8080
 
 # Kafka CLI (опционально, профиль tools)
+# перед командами создай /tmp/client.properties — см. раздел «Kafka CLI»
 docker compose --profile tools up -d kafka-cli
-docker compose exec kafka-cli /opt/kafka/bin/kafka-topics.sh \
-  --bootstrap-server redpanda:9092 --list
 ```
 
 Остановка:
@@ -69,6 +92,35 @@ docker compose up -d --build
 
 Если меняешь `REDPANDA_KAFKA_PORT`, поменяй и `broker.bootstrap_servers` в `config.yaml`.
 
+## Авторизация
+
+Kafka API защищён SASL/SCRAM. Пользователи и ACL создаются хуком `init-auth.sh` при старте.
+
+Пользователи и пароли задаются в `.env`:
+
+- `admin` — суперюзер;
+- `producer` — запись в `test.*`;
+- `consumer` — чтение `test.*` и группы `test-*`.
+
+Имена пользователей можно переопределить через `REDPANDA_*_USER`, пароли — через
+`REDPANDA_*_PASSWORD` (см. `.env.example`).
+
+ACL:
+
+- `producer`: `write`, `describe` на `test.` (prefixed);
+- `consumer`: `read`, `describe` на `test.` и `read`, `describe` на группу `test-` (prefixed);
+- `telemetry.*` тестовым пользователям недоступны; доступ есть только у `admin`.
+
+Команды `rpk` к Kafka API выполняются с кредами admin:
+
+```bash
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic list
+```
+
+`rpk cluster health` идёт через Admin API и работает без авторизации.
+
 ## Топики
 
 Создаются скриптом `init-topics.sh`, который вшит в образ и запускается через `post_start`
@@ -87,7 +139,9 @@ docker compose up -d --build
 Проверка конфигурации топика:
 
 ```bash
-docker compose exec -T redpanda rpk topic describe telemetry.runs
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic describe telemetry.runs
 ```
 
 `post_start` — lifecycle-hook Compose (нужен Compose ≥ 2.30; в проекте 2.40). Он запускается
@@ -96,7 +150,9 @@ docker compose exec -T redpanda rpk topic describe telemetry.runs
 проверять результат лучше по списку топиков:
 
 ```bash
-docker compose exec -T redpanda rpk topic list
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic list
 ```
 
 Перезапустить создание топиков вручную (идемпотентно):
@@ -134,10 +190,18 @@ entrypoint Redpanda не переопределяется, поэтому lifecy
 ## Smoke-тест
 
 ```bash
-echo '{"event_type":"smoke.test","message":"hello"}' | \
-  docker compose exec -T redpanda rpk topic produce telemetry.runs
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic create test.smoke -p 2 -r 1 --if-not-exists
 
-docker compose exec -T redpanda rpk topic consume telemetry.runs --num 1
+echo '{"event_type":"smoke.test","message":"hello"}' | \
+  docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic produce test.smoke
+
+docker compose exec -T redpanda \
+  rpk -X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256 \
+  topic consume test.smoke --num 1
 ```
 
 Или открой Console (`--profile console`) и посмотри сообщение в топике.
@@ -153,26 +217,28 @@ docker compose exec -T redpanda rpk topic consume telemetry.runs --num 1
 # поднять инструментальный контейнер (JVM запускается только на время команды)
 docker compose --profile tools up -d kafka-cli
 
+# properties для SASL: создаётся внутри контейнера
+docker compose exec -T kafka-cli sh -c "cat > /tmp/client.properties <<EOF
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=SCRAM-SHA-256
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username=\"${REDPANDA_ADMIN_USER}\" password=\"${REDPANDA_ADMIN_PASSWORD}\";
+EOF"
+
 # топики
 docker compose exec kafka-cli /opt/kafka/bin/kafka-topics.sh \
-  --bootstrap-server redpanda:9092 --list
+  --bootstrap-server redpanda:9092 --command-config /tmp/client.properties --list
 
 # consumer groups
 docker compose exec kafka-cli /opt/kafka/bin/kafka-consumer-groups.sh \
-  --bootstrap-server redpanda:9092 --list
+  --bootstrap-server redpanda:9092 --command-config /tmp/client.properties --list
 
 # чтение топика
 docker compose exec kafka-cli /opt/kafka/bin/kafka-console-consumer.sh \
-  --bootstrap-server redpanda:9092 --topic telemetry.runs --from-beginning
+  --bootstrap-server redpanda:9092 --command-config /tmp/client.properties \
+  --topic telemetry.runs --from-beginning
 ```
 
-One-shot вариант без постоянного контейнера:
-
-```bash
-docker compose --profile tools run --rm \
-  --entrypoint /opt/kafka/bin/kafka-topics.sh kafka-cli \
-  --bootstrap-server redpanda:9092 --list
-```
+One-shot вариант требует смонтировать properties-файл с SASL; проще использовать постоянный `kafka-cli` из примера выше.
 
 Особенности:
 
@@ -193,6 +259,11 @@ broker:
   bootstrap_servers: localhost:19092
   client_id: metacritic-research
   consumer_group: metacritic-live-log
+  security:
+    enabled: true
+    mechanism: SCRAM-SHA-256
+    username_env: KAFKA_SASL_USERNAME
+    password_env: KAFKA_SASL_PASSWORD
   topics:
     runs: telemetry.runs
     game_cards: telemetry.game_cards
@@ -209,17 +280,27 @@ broker:
 
 - **Healthcheck не зелёный** — `docker compose logs redpanda`, проверь память Docker Desktop
   и свободные порты (`ss -ltn | grep -E ':(19092|9644|8080)'`).
+- **`Topic authorization failed`** — команда `rpk` к Kafka API запущена без кредов или у пользователя нет ACL.
+  Используй `-X user=admin -X pass="${REDPANDA_ADMIN_PASSWORD}" -X sasl.mechanism=SCRAM-SHA-256`.
+- **Console не подключается** — проверь `KAFKA_SASL_ENABLED`, `KAFKA_SASL_USERNAME`,
+  `KAFKA_SASL_PASSWORD`, `KAFKA_SASL_MECHANISM` в сервисе `console`.
+- **kafka-cli: ошибка аутентификации** — создай `/tmp/client.properties` и передай `--command-config`.
+- **Сменил пароль в env** — существующие SCRAM-пользователи остаются в volume. Пересоздай кластер:
+  `docker compose down -v && docker compose up -d --build`.
+- **`init-auth` hook упал** — Compose покажет ошибку при `up`; выполни вручную:
+  `docker compose exec -T redpanda /usr/local/bin/init-auth.sh`.
 - **`init-topics` hook упал** — Compose покажет ошибку при `up`; чаще всего брокер не стал healthy
   за 60 секунд или занят порт. Исправь и выполни вручную (там будет полный вывод):
   `docker compose exec -T redpanda /usr/local/bin/init-topics.sh`.
 - **Порт занят** — переопредели `REDPANDA_*_PORT` и обнови `broker.bootstrap_servers`.
 - **Мало памяти** — не запускай профиль `console` постоянно; при необходимости останови
   другие контейнеры Docker Desktop. Брокеру оставлен лимит 1 ГБ (`--memory=1G`).
-- **Нужен чистый старт** — `docker compose down -v && docker compose up -d`.
+- **Нужен чистый старт** — `docker compose down -v && docker compose up -d --build`.
 
 ## Что лежит здесь
 
-- `Dockerfile` — тонкий образ Redpanda со скриптом инициализации;
+- `Dockerfile` — тонкий образ Redpanda со скриптами инициализации;
+- `init-auth.sh` — создание SASL-пользователей и ACL после старта брокера;
 - `init-topics.sh` — создание топиков после старта брокера;
 - `README.md` — этот runbook.
 
@@ -228,7 +309,7 @@ broker:
 
 - `redpanda.yaml` — если флагов брокера в compose станет слишком много;
 - `console.yaml` — если env-переменных Console не хватит (schema registry, несколько кластеров);
-- `bootstrap.yaml` — при включении SASL/суперюзера;
-- `certs/` — TLS/SASL (секреты в git не коммитим).
+- `bootstrap.yaml` — если SASL-настройки вынесут из compose;
+- `certs/` — TLS (секреты в git не коммитим).
 
 Данные брокера хранятся в named volume `redpanda-data`, не в репозитории.

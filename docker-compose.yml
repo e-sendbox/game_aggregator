@@ -21,6 +21,17 @@ services:
       - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${REDPANDA_KAFKA_PORT:-19092}
       - --rpc-addr=redpanda:33145
       - --advertise-rpc-addr=redpanda:33145
+      - --set
+      - redpanda.enable_sasl=true
+      - --set
+      - redpanda.superusers=${REDPANDA_ADMIN_USER:-admin}
+    environment:
+      REDPANDA_ADMIN_USER: ${REDPANDA_ADMIN_USER:-admin}
+      REDPANDA_ADMIN_PASSWORD: ${REDPANDA_ADMIN_PASSWORD:?set REDPANDA_ADMIN_PASSWORD in .env}
+      REDPANDA_PRODUCER_USER: ${REDPANDA_PRODUCER_USER:-producer}
+      REDPANDA_PRODUCER_PASSWORD: ${REDPANDA_PRODUCER_PASSWORD:?set REDPANDA_PRODUCER_PASSWORD in .env}
+      REDPANDA_CONSUMER_USER: ${REDPANDA_CONSUMER_USER:-consumer}
+      REDPANDA_CONSUMER_PASSWORD: ${REDPANDA_CONSUMER_PASSWORD:?set REDPANDA_CONSUMER_PASSWORD in .env}
     ports:
       - "127.0.0.1:${REDPANDA_KAFKA_PORT:-19092}:19092"
       - "127.0.0.1:${REDPANDA_ADMIN_PORT:-9644}:9644"
@@ -38,6 +49,7 @@ services:
       retries: 12
       start_period: 15s
     post_start:
+      - command: ["/usr/local/bin/init-auth.sh"]
       - command: ["/usr/local/bin/init-topics.sh"]
     restart: unless-stopped
     logging:
@@ -57,6 +69,8 @@ services:
     command: ["infinity"]
     environment:
       KAFKA_HEAP_OPTS: "-Xms64m -Xmx256m"
+      REDPANDA_ADMIN_USER: ${REDPANDA_ADMIN_USER:-admin}
+      REDPANDA_ADMIN_PASSWORD: ${REDPANDA_ADMIN_PASSWORD:?set REDPANDA_ADMIN_PASSWORD in .env}
     mem_limit: 512m
     restart: unless-stopped
     logging:
@@ -73,6 +87,10 @@ services:
         condition: service_healthy
     environment:
       KAFKA_BROKERS: redpanda:9092
+      KAFKA_SASL_ENABLED: "true"
+      KAFKA_SASL_USERNAME: ${REDPANDA_ADMIN_USER:-admin}
+      KAFKA_SASL_PASSWORD: ${REDPANDA_ADMIN_PASSWORD:?set REDPANDA_ADMIN_PASSWORD in .env}
+      KAFKA_SASL_MECHANISM: SCRAM-SHA-256
       REDPANDA_ADMINAPI_ENABLED: "true"
       REDPANDA_ADMINAPI_URLS: http://redpanda:9644
     ports:

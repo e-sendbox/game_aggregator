@@ -2,16 +2,24 @@
 set -euo pipefail
 
 BROKERS="${REDPANDA_BROKERS:-localhost:9092}"
-RPK=(rpk -X "brokers=${BROKERS}")
+ADMIN_USER="${REDPANDA_ADMIN_USER:-admin}"
+ADMIN_PASS="${REDPANDA_ADMIN_PASSWORD:?REDPANDA_ADMIN_PASSWORD is required}"
+RPK=(
+    rpk
+    -X "brokers=${BROKERS}"
+    -X "user=${ADMIN_USER}"
+    -X "pass=${ADMIN_PASS}"
+    -X "sasl.mechanism=SCRAM-SHA-256"
+)
 
 echo "init-topics: waiting for Redpanda at ${BROKERS}..."
 for _ in {1..60}; do
-    if "${RPK[@]}" cluster health >/dev/null 2>&1; then
+    if rpk cluster health >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
-"${RPK[@]}" cluster health >/dev/null
+rpk cluster health >/dev/null
 
 echo "init-topics: creating telemetry topics..."
 "${RPK[@]}" topic create \

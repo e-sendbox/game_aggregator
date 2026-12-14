@@ -38,6 +38,11 @@ broker:
   bootstrap_servers: localhost:19092   # external listener из docker-compose.yml
   client_id: metacritic-research
   consumer_group: metacritic-live-log
+  security:
+    enabled: true
+    mechanism: SCRAM-SHA-256
+    username_env: KAFKA_SASL_USERNAME
+    password_env: KAFKA_SASL_PASSWORD
   topics:
     runs: telemetry.runs
     game_cards: telemetry.game_cards
