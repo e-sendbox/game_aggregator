@@ -95,11 +95,14 @@ Gtest/
 ├── docker-compose.yml       — Redpanda (custom image + post_start) + Console/Kafka CLI профили
 ├── config.yaml              — локальная конфигурация (игнорируется git)
 ├── config.example.yaml      — шаблон конфига для клонирующих репозиторий
+├── .env.example             — шаблон SASL-паролей брокера
+├── .env                     — локальные SASL-пароли (игнорируется git)
 ├── requirements.txt         — зависимости Python
-├── pytest.ini               — конфиг pytest: testpaths и pythonpath
+├── pytest.ini               — конфиг pytest: testpaths, pythonpath, markers
 ├── infra/
 │   └── brocker/
 │       ├── Dockerfile       — тонкий образ Redpanda со скриптом инициализации
+│       ├── init-auth.sh     — создание SASL-пользователей и ACL
 │       ├── init-topics.sh   — создание топиков после старта брокера (post_start)
 │       └── README.md        — локальный Redpanda: запуск, порты, топики, сброс
 ├── plan/
@@ -126,15 +129,65 @@ Gtest/
 │   │   └── scheduler.py      — cron-парсер и фоновый планировщик
 │   ├── db.py                 — методы доступа к БД
 │   └── models.py             — SQLAlchemy-модели
-├── tests/
-│   ├── agent/                — pytest приложения: парсеры, БД, сервисы, критерии, scheduler
-│   │   └── fixtures/         — реальные HTML-файлы для тестов
-│   └── brocker/              — тесты инфраструктуры брокера (зарезервировано)
 ├── web/
 │   ├── app.py                — FastAPI: роуты, SSE, управление процессами
 │   ├── templates/            — Jinja2: base, games_list, game_card, settings
 │   └── static/               — CSS/JS/иконки (тёмная тема, форматирование LLM-текстов)
 └── logs/                     — access.log, error.log, activity.log (создаются при запуске)
+```
+
+### Структура автотестов
+
+Автотесты отделены от кода приложения и делятся на unit, integration и e2e. Integration построены по схеме Service Object: тесты → steps → clients; тестовые данные — factories.
+
+```text
+tests/
+├── unit/
+│   ├── agent/                  — pytest приложения: парсеры, БД, сервисы, критерии, scheduler
+│   │   └── fixtures/           — реальные HTML-файлы для тестов
+│   └── kafka/                  — быстрые тесты без брокера: фабрики, дедуп, конфиг
+├── integration/
+│   ├── conftest.py             — env, run_id, проверка здоровья брокера
+│   └── kafka/
+│       ├── conftest.py         — фикстуры admin/producer/consumer, топики и группы
+│       ├── clients/            — API Object: обёртки над confluent-kafka
+│       │   ├── config.py       — bootstrap + SASL/SCRAM
+│       │   ├── errors.py       — KafkaError -> стабильные имена
+│       │   ├── admin.py        — AdminClient: топики, группы, офсеты
+│       │   ├── producer.py     — Producer: публикация и delivery reports
+│       │   └── consumer.py     — Consumer: poll, seek, commit
+│       ├── steps/              — Service Object: бизнес-шаги
+│       │   ├── topics.py       — создание и удаление test.* топиков
+│       │   ├── publish.py      — публикация событий и дублей
+│       │   ├── consume.py      — чтение и дедупликация по event_id
+│       │   ├── offsets.py      — commit, lag, reset offsets
+│       │   ├── access.py       — проверки SASL и ACL
+│       │   └── pipeline.py     — publish -> consume -> commit
+│       ├── data/               — Builder/Factory: тестовые данные
+│       │   ├── envelope.py     — EventEnvelope
+│       │   ├── factories.py    — EventFactory
+│       │   ├── credentials.py  — Credentials + env
+│       │   └── topics.py       — TopicSpec и имена
+│       ├── test_publish.py     — T-001–T-008
+│       ├── test_dedup.py       — T-009
+│       ├── test_consume.py     — T-010–T-018
+│       ├── test_offsets_lag.py — T-019–T-025
+│       └── test_auth_acl.py    — T-026–T-036
+└── e2e/                        — сквозные тесты приложения (позже)
+```
+
+Запуск:
+
+```bash
+# unit: без внешних сервисов
+pytest
+
+# integration: нужна запущенная Redpanda и .env
+docker compose up -d
+pytest tests/integration -m integration
+
+# только критичный smoke
+pytest tests/integration -m "integration and p0"
 ```
 
 ---

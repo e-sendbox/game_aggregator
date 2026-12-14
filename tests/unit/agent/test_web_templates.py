@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from jinja2 import Environment, FileSystemLoader
 
-TEMPLATES = pathlib.Path(__file__).resolve().parents[2] / "web" / "templates"
+TEMPLATES = pathlib.Path(__file__).resolve().parents[3] / "web" / "templates"
 
 
 def _render_game_card() -> str:
