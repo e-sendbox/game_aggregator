@@ -1,81 +1,48 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from confluent_kafka import KafkaError, KafkaException
 
-_ERROR_NAMES = {
-    KafkaError._AUTHENTICATION: "SASL_AUTHENTICATION_FAILED",
-    KafkaError.TOPIC_AUTHORIZATION_FAILED: "TOPIC_AUTHORIZATION_FAILED",
-    KafkaError.GROUP_AUTHORIZATION_FAILED: "GROUP_AUTHORIZATION_FAILED",
-    KafkaError.UNKNOWN_TOPIC_OR_PART: "UNKNOWN_TOPIC_OR_PARTITION",
-    KafkaError.TOPIC_ALREADY_EXISTS: "TOPIC_ALREADY_EXISTS",
-    KafkaError.GROUP_ID_NOT_FOUND: "GROUP_ID_NOT_FOUND",
-    KafkaError._TIMED_OUT: "TIMED_OUT",
-    KafkaError._TRANSPORT: "TRANSPORT_ERROR",
-    KafkaError._ALL_BROKERS_DOWN: "ALL_BROKERS_DOWN",
-    KafkaError._MSG_TIMED_OUT: "MESSAGE_TIMED_OUT",
-    KafkaError._NO_OFFSET: "NO_OFFSET",
-    KafkaError.OFFSET_OUT_OF_RANGE: "OFFSET_OUT_OF_RANGE",
-    KafkaError._PARTITION_EOF: "PARTITION_EOF",
+SASL_AUTHENTICATION_FAILED = "SASL_AUTHENTICATION_FAILED"
+
+KAFKA_PYTHON_ERROR_NAMES = {
+    "TopicAuthorizationFailedError": "TOPIC_AUTHORIZATION_FAILED",
+    "GroupAuthorizationFailedError": "GROUP_AUTHORIZATION_FAILED",
+    "AuthenticationFailedError": SASL_AUTHENTICATION_FAILED,
+    "KafkaTimeoutError": "_TIMED_OUT",
+    "UnknownTopicOrPartitionError": "_UNKNOWN_TOPIC_OR_PART",
 }
 
 
-@dataclass(frozen=True)
-class KafkaFailure:
-    code: int | None
-    name: str
-    text: str
-
-    @property
-    def is_auth(self) -> bool:
-        return self.name == "SASL_AUTHENTICATION_FAILED"
-
-    @property
-    def is_topic_denied(self) -> bool:
-        return self.name == "TOPIC_AUTHORIZATION_FAILED"
-
-    @property
-    def is_group_denied(self) -> bool:
-        return self.name == "GROUP_AUTHORIZATION_FAILED"
+class KafkaOperationError(RuntimeError):
+    def __init__(self, name: str, message: str) -> None:
+        self.name = name
+        self.message = message
+        super().__init__(f"{name}: {message}")
 
 
-def error_name(code: int | None) -> str:
-    if code is None:
-        return "UNKNOWN"
-    return _ERROR_NAMES.get(code, f"KAFKA_ERROR_{code}")
+def _normalize_kafka_error_name(name: str) -> str:
+    if name == "_AUTHENTICATION":
+        return SASL_AUTHENTICATION_FAILED
+    return name
 
 
-def failure_from_error(error: KafkaError | None) -> KafkaFailure | None:
-    if error is None:
-        return None
-    code = error.code()
-    return KafkaFailure(code=code, name=error_name(code), text=str(error))
+def error_name(value: object) -> str:
+    if isinstance(value, KafkaError):
+        return _normalize_kafka_error_name(value.name())
+    if isinstance(value, KafkaException):
+        if value.args and isinstance(value.args[0], KafkaError):
+            return _normalize_kafka_error_name(value.args[0].name())
+        return type(value).__name__
+    if isinstance(value, BaseException):
+        return KAFKA_PYTHON_ERROR_NAMES.get(type(value).__name__, type(value).__name__)
+    return str(value)
 
 
-def failure_from_exception(exc: BaseException) -> KafkaFailure:
-    if isinstance(exc, KafkaException) and exc.args:
-        first = exc.args[0]
-        if isinstance(first, KafkaError):
-            return failure_from_error(first) or KafkaFailure(
-                code=None, name="UNKNOWN", text=str(exc)
-            )
-    if isinstance(exc, KafkaError):
-        return failure_from_error(exc) or KafkaFailure(
-            code=None, name="UNKNOWN", text=str(exc)
-        )
-    return KafkaFailure(code=None, name=type(exc).__name__, text=str(exc))
+def error_text(value: object) -> str:
+    if isinstance(value, KafkaException) and value.args and isinstance(value.args[0], KafkaError):
+        return str(value.args[0])
+    return str(value)
 
 
-class KafkaClientError(Exception):
-    def __init__(self, failure: KafkaFailure) -> None:
-        super().__init__(failure.text)
-        self.failure = failure
-
-    @property
-    def code(self) -> int | None:
-        return self.failure.code
-
-    @property
-    def name(self) -> str:
-        return self.failure.name
+def operation_error(exc: BaseException) -> KafkaOperationError:
+    return KafkaOperationError(error_name(exc), error_text(exc))

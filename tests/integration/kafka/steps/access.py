@@ -1,297 +1,179 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 
-from confluent_kafka import Producer
+from confluent_kafka import Consumer
 
-from ..clients.admin import KafkaAdminClient
-from ..clients.config import KafkaConnection
-from ..clients.consumer import ConsumedMessage, KafkaConsumerClient
-from ..clients.errors import (
-    KafkaClientError,
-    KafkaFailure,
-    failure_from_error,
-    failure_from_exception,
+from ..clients.config import BrokerSettings, consumer_config, producer_config
+from ..clients.consumer import (
+    DirectFetchResult,
+    KafkaConsumer,
+    PollAttempt,
+    direct_fetch_without_group,
 )
-from ..clients.producer import Delivery, KafkaProducerClient, MessageSpec
-from ..data.credentials import Credentials
+from ..clients.errors import error_name, error_text
+from ..clients.producer import DeliveryResult
+from ..data.credentials import Credential
 from ..data.envelope import EventEnvelope
 
 
-@dataclass
-class OperationResult:
-    ok: bool = False
-    failure: KafkaFailure | None = None
-    messages: list[ConsumedMessage] = field(default_factory=list)
-    delivery: Delivery | None = None
-    topics: set[str] = field(default_factory=set)
-    elapsed: float = 0.0
-
-    @property
-    def error_name(self) -> str | None:
-        return self.failure.name if self.failure else None
-
-    @property
-    def error_code(self) -> int | None:
-        return self.failure.code if self.failure else None
+@dataclass(frozen=True)
+class AuthAttempt:
+    ok: bool
+    errors: list[tuple[str, str]]
+    elapsed: float
 
 
 class AccessSteps:
-    def __init__(self, connection: KafkaConnection) -> None:
-        self.connection = connection
+    def __init__(self, settings: BrokerSettings) -> None:
+        self._settings = settings
 
-    def admin(self, credentials: Credentials | None) -> KafkaAdminClient:
-        return KafkaAdminClient(self.connection.admin_config(credentials))
-
-    def producer(self, credentials: Credentials | None) -> KafkaProducerClient:
-        return KafkaProducerClient(self.connection.producer_config(credentials))
-
-    def consumer(
+    def authenticate(
         self,
-        credentials: Credentials | None,
-        group: str,
-        auto_offset_reset: str = "earliest",
-    ) -> KafkaConsumerClient:
-        return KafkaConsumerClient(
-            self.connection.consumer_config(
-                credentials,
-                group,
-                auto_offset_reset=auto_offset_reset,
-            )
-        )
-
-    def attempt_authenticate(
-        self,
-        credentials: Credentials | None,
-        timeout: float = 5.0,
-    ) -> OperationResult:
-        """Проверить SASL отдельно: librdkafka отдаёт auth-ошибку через error_cb."""
-        started = time.monotonic()
-        failures: list[KafkaFailure] = []
-
-        def on_error(error) -> None:
-            failure = failure_from_error(error)
-            if failure is not None:
-                failures.append(failure)
-
-        config = self.connection.producer_config(
-            credentials,
-            **{
-                "socket.timeout.ms": 1000,
-                "request.timeout.ms": 1000,
-                "message.timeout.ms": 2000,
-                "reconnect.backoff.ms": 100,
-                "reconnect.backoff.max.ms": 500,
-                "log_level": 0,
-                "error_cb": on_error,
-            },
-        )
-        producer = Producer(config)
-        try:
-            producer.produce("test.auth-probe", value=b"x")
-        except Exception as exc:
-            failures.append(failure_from_exception(exc))
-        producer.flush(timeout)
-        producer.poll(0)
-
-        failure = next((item for item in failures if item.is_auth), None)
-        if failure is None:
-            failure = failures[-1] if failures else KafkaFailure(
-                code=None,
-                name="NO_AUTH_ERROR",
-                text="librdkafka did not report an authentication error",
-            )
-        result = OperationResult(ok=False, failure=failure)
-        result.elapsed = time.monotonic() - started
-        return result
-
-    def attempt_admin(
-        self,
-        credentials: Credentials | None,
-        timeout: float = 5.0,
-    ) -> OperationResult:
-        started = time.monotonic()
-        result = OperationResult()
-        try:
-            result.topics = self.admin(credentials).list_topics(timeout=timeout)
-            result.ok = True
-        except Exception as exc:
-            result.failure = (
-                exc.failure if isinstance(exc, KafkaClientError)
-                else failure_from_exception(exc)
-            )
-        result.elapsed = time.monotonic() - started
-        return result
-
-    def attempt_publish(
-        self,
-        credentials: Credentials | None,
-        topic: str,
-        event: EventEnvelope,
         *,
+        role: str = "producer",
+        username: str | None = None,
+        password: str | None = None,
+        with_sasl: bool = True,
+        timeout: float = 2.0,
+    ) -> AuthAttempt:
+        credential = self._settings.credentials.for_role(role)
+        login = username or credential.username
+        secret = credential.password if password is None else password
+        errors: list[tuple[str, str]] = []
+
+        def on_error(err) -> None:
+            errors.append((error_name(err), error_text(err)))
+
+        config = consumer_config(
+            Credential(login, secret),
+            self._settings,
+            group_id=f"test-auth-{uuid.uuid4().hex[:8]}",
+            with_sasl=with_sasl,
+            client_id=f"auth-probe-{uuid.uuid4().hex[:6]}",
+        )
+        config["error_cb"] = on_error
+        started = time.monotonic()
+        consumer = Consumer(config)
+        try:
+            try:
+                consumer.list_topics(timeout=timeout)
+            except Exception as exc:
+                errors.append((error_name(exc), error_text(exc)))
+            if not errors:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and not errors:
+                    consumer.poll(0.1)
+        finally:
+            try:
+                consumer.close()
+            except Exception:
+                pass
+        elapsed = time.monotonic() - started
+        return AuthAttempt(ok=not errors, errors=errors, elapsed=elapsed)
+
+    def publish(
+        self,
+        *,
+        role: str,
+        topic: str,
+        event: EventEnvelope | bytes | str,
         key: bytes | str | None = None,
         headers: list[tuple[str, bytes | str | None]] | None = None,
-        partition: int | None = None,
-        timeout: float = 10.0,
-    ) -> OperationResult:
-        started = time.monotonic()
-        producer = KafkaProducerClient(
-            self.connection.producer_config(
-                credentials,
-                **{
-                    "enable.idempotence": False,
-                    "message.timeout.ms": 5000,
-                },
-            )
+    ) -> DeliveryResult:
+        credential = self._settings.credentials.for_role(role)
+        config = producer_config(
+            credential,
+            self._settings,
+            client_id=f"access-producer-{uuid.uuid4().hex[:6]}",
+            **{"message.timeout.ms": 3000, "enable.idempotence": False},
         )
-        result = OperationResult()
+        from confluent_kafka import Producer
+
+        producer = Producer(config)
+        outcomes: list[DeliveryResult] = []
+
+        def on_delivery(err, msg) -> None:
+            if err is not None:
+                outcomes.append(
+                    DeliveryResult(
+                        ok=False,
+                        error_name=error_name(err),
+                        error_text=error_text(err),
+                    )
+                )
+            else:
+                outcomes.append(
+                    DeliveryResult(
+                        ok=True,
+                        partition=msg.partition(),
+                        offset=msg.offset(),
+                    )
+                )
+
+        value = event.to_bytes() if isinstance(event, EventEnvelope) else (
+            event.encode("utf-8") if isinstance(event, str) else event
+        )
+        kwargs: dict[str, object] = {}
+        if key is not None:
+            kwargs["key"] = key.encode("utf-8") if isinstance(key, str) else key
+        if headers is not None:
+            kwargs["headers"] = headers
         try:
-            delivery = producer.send(
-                MessageSpec(
-                    topic=topic,
-                    value=event.to_bytes(),
-                    key=key,
-                    headers=headers,
-                    partition=partition,
-                ),
-                timeout=timeout,
-            )
-            result.delivery = delivery
-            result.ok = delivery.ok
-            result.failure = delivery.failure
+            producer.produce(topic, value=value, callback=on_delivery, **kwargs)
         except Exception as exc:
-            result.failure = (
-                exc.failure if isinstance(exc, KafkaClientError)
-                else failure_from_exception(exc)
+            return DeliveryResult(
+                ok=False,
+                error_name=error_name(exc),
+                error_text=error_text(exc),
             )
-        finally:
-            producer.close()
-        result.elapsed = time.monotonic() - started
-        return result
+        producer.flush(5)
+        if outcomes:
+            return outcomes[0]
+        return DeliveryResult(
+            ok=False,
+            error_name="_MSG_TIMED_OUT",
+            error_text="delivery callback was not called",
+        )
 
     def attempt_read(
         self,
-        credentials: Credentials | None,
+        *,
+        role: str,
         topic: str,
-        partitions: list[int],
-        group: str,
-        timeout: float = 5.0,
-    ) -> OperationResult:
-        started = time.monotonic()
-        consumer = self.consumer(credentials, group)
-        result = OperationResult()
+        group_id: str,
+        partition: int = 0,
+        timeout: float = 2.0,
+    ) -> PollAttempt:
+        credential = self._settings.credentials.for_role(role)
+        consumer = KafkaConsumer(
+            credential,
+            self._settings,
+            group_id=group_id,
+            auto_offset_reset="earliest",
+        )
         try:
-            consumer.assign(topic, partitions)
-            # OffsetFetch проверяет READ ACL и не требует наличия сообщений в топике.
-            consumer.committed(topic, partitions)
-            result.messages = consumer.poll_many(
-                limit=1,
-                timeout=timeout,
-                idle_timeout=min(0.5, timeout / 2),
-            )
-            result.ok = True
-        except Exception as exc:
-            result.failure = (
-                exc.failure if isinstance(exc, KafkaClientError)
-                else failure_from_exception(exc)
+            return consumer.attempt_poll_error(
+                topic, partition=partition, timeout=timeout
             )
         finally:
             consumer.close()
-        result.elapsed = time.monotonic() - started
-        return result
 
-    def attempt_read_without_group(
+    def direct_fetch(
         self,
-        credentials: Credentials | None,
+        *,
+        role: str,
         topic: str,
-        partitions: list[int],
-        timeout: float = 5.0,
-    ) -> OperationResult:
-        """Fetch без consumer group: проверяем READ ACL, не задевая group ACL."""
-        from kafka import KafkaConsumer as PyKafkaConsumer
-        from kafka import TopicPartition as PyTopicPartition
-
-        started = time.monotonic()
-        result = OperationResult()
-        config = {
-            "bootstrap_servers": self.connection.bootstrap_servers,
-            "group_id": None,
-            "enable_auto_commit": False,
-            "auto_offset_reset": "earliest",
-            "request_timeout_ms": int(timeout * 1000),
-            "consumer_timeout_ms": int(timeout * 1000),
-        }
-        if credentials is None:
-            config["security_protocol"] = "PLAINTEXT"
-        else:
-            config.update(
-                {
-                    "security_protocol": self.connection.security_protocol,
-                    "sasl_mechanism": self.connection.sasl_mechanism,
-                    "sasl_plain_username": credentials.username,
-                    "sasl_plain_password": credentials.password,
-                }
-            )
-        consumer = None
-        try:
-            consumer = PyKafkaConsumer(**config)
-            assignments = [PyTopicPartition(topic, partition) for partition in partitions]
-            consumer.assign(assignments)
-            for assignment in assignments:
-                consumer.seek(assignment, 0)
-            consumer.poll(timeout_ms=int(timeout * 1000), max_records=1)
-            result.ok = True
-        except Exception as exc:
-            name = type(exc).__name__
-            mapping = {
-                "TopicAuthorizationFailedError": "TOPIC_AUTHORIZATION_FAILED",
-                "GroupAuthorizationFailedError": "GROUP_AUTHORIZATION_FAILED",
-                "AuthenticationFailedError": "SASL_AUTHENTICATION_FAILED",
-            }
-            if name in mapping:
-                result.failure = KafkaFailure(
-                    code=getattr(exc, "errno", None),
-                    name=mapping[name],
-                    text=str(exc),
-                )
-            else:
-                result.failure = failure_from_exception(exc)
-        finally:
-            if consumer is not None:
-                try:
-                    consumer.close()
-                except Exception:
-                    pass
-        result.elapsed = time.monotonic() - started
-        return result
-
-    def attempt_subscribe_commit(
-        self,
-        credentials: Credentials | None,
-        topic: str,
-        group: str,
-        timeout: float = 5.0,
-    ) -> OperationResult:
-        started = time.monotonic()
-        consumer = self.consumer(credentials, group)
-        result = OperationResult()
-        try:
-            consumer.subscribe([topic])
-            result.messages = consumer.poll_many(
-                limit=1,
-                timeout=timeout,
-                idle_timeout=min(0.5, timeout / 2),
-            )
-            if result.messages:
-                consumer.commit()
-            result.ok = True
-        except Exception as exc:
-            result.failure = (
-                exc.failure if isinstance(exc, KafkaClientError)
-                else failure_from_exception(exc)
-            )
-        finally:
-            consumer.close()
-        result.elapsed = time.monotonic() - started
-        return result
+        partition: int = 0,
+        timeout_ms: int = 2500,
+    ) -> DirectFetchResult:
+        credential = self._settings.credentials.for_role(role)
+        return direct_fetch_without_group(
+            credential,
+            self._settings,
+            topic,
+            partition=partition,
+            timeout_ms=timeout_ms,
+        )

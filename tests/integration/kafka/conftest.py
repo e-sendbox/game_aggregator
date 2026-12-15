@@ -1,193 +1,188 @@
 from __future__ import annotations
 
+import time
+from typing import Callable
+
 import pytest
 
-from tests.integration.kafka.clients.admin import KafkaAdminClient
-from tests.integration.kafka.clients.config import KafkaConnection
-from tests.integration.kafka.clients.consumer import KafkaConsumerClient
-from tests.integration.kafka.clients.producer import KafkaProducerClient
-from tests.integration.kafka.data.credentials import Credentials, KafkaEnv
-from tests.integration.kafka.data.factories import EventFactory, user_headers
+from tests.integration.kafka.clients.admin import KafkaAdmin
+from tests.integration.kafka.clients.config import BrokerSettings, load_broker_settings
+from tests.integration.kafka.clients.consumer import KafkaConsumer
+from tests.integration.kafka.clients.producer import KafkaProducer
+from tests.integration.kafka.data.factories import EventFactory
 from tests.integration.kafka.data.topics import (
     TopicSpec,
-    foreign_group_name,
-    group_name,
+    new_run_id,
+    slugify_test_name,
+    unique_group_name,
+    unique_topic_name,
 )
 from tests.integration.kafka.steps.access import AccessSteps
 from tests.integration.kafka.steps.consume import ConsumeSteps
 from tests.integration.kafka.steps.offsets import OffsetSteps
-from tests.integration.kafka.steps.pipeline import PipelineSteps
 from tests.integration.kafka.steps.publish import PublishSteps
 from tests.integration.kafka.steps.topics import TopicSteps
 
 
-@pytest.fixture(scope="session")
-def admin(
-    connection: KafkaConnection,
-    kafka_env: KafkaEnv,
-    broker: set[str],
-) -> KafkaAdminClient:
-    return KafkaAdminClient(connection.admin_config(kafka_env.admin))
+class ResourceTracker:
+    def __init__(
+        self,
+        admin: KafkaAdmin,
+        settings: BrokerSettings,
+        run_id: str,
+        test_slug: str,
+    ) -> None:
+        self.admin = admin
+        self.settings = settings
+        self.run_id = run_id
+        self.test_slug = test_slug
+        self.topics: list[str] = []
+        self.groups: list[str] = []
+        self.consumers: list[ConsumeSteps] = []
+        self.producers: list[PublishSteps] = []
+        self._topic_index = 0
+        self._group_indexes: dict[str, int] = {}
+        self._topic_steps = TopicSteps(admin)
 
-
-@pytest.fixture
-def events(run_id: str) -> EventFactory:
-    return EventFactory(run_id)
-
-
-@pytest.fixture
-def headers() -> list[tuple[str, bytes]]:
-    return user_headers()
-
-
-@pytest.fixture
-def topics(admin: KafkaAdminClient, run_id: str) -> TopicSteps:
-    return TopicSteps(admin, run_id)
-
-
-@pytest.fixture
-def topic_factory(topics: TopicSteps):
-    created: list[TopicSpec] = []
-
-    def make(slug: str, partitions: int = 2) -> TopicSpec:
-        spec = topics.create(slug, partitions=partitions)
-        created.append(spec)
+    def create_topic(self, *, partitions: int = 2) -> TopicSpec:
+        name = unique_topic_name(self.run_id, self.test_slug, self._topic_index)
+        self._topic_index += 1
+        spec = self._topic_steps.create(partitions=partitions, name=name)
+        self.topics.append(spec.name)
         return spec
 
-    yield make
-    for spec in reversed(created):
-        try:
-            topics.delete(spec)
-        except Exception:
-            pass
+    def track_group(self, group_id: str) -> str:
+        if group_id not in self.groups:
+            self.groups.append(group_id)
+        return group_id
+
+    def new_group(self, prefix: str = "test") -> str:
+        index = self._group_indexes.get(prefix, 0)
+        self._group_indexes[prefix] = index + 1
+        name = unique_group_name(self.run_id, self.test_slug, prefix, index)
+        return self.track_group(name)
+
+    def track_consumer(self, steps: ConsumeSteps) -> ConsumeSteps:
+        self.consumers.append(steps)
+        return steps
+
+    def track_producer(self, steps: PublishSteps) -> PublishSteps:
+        self.producers.append(steps)
+        return steps
+
+    def cleanup(self) -> None:
+        for producer in reversed(self.producers):
+            producer.close()
+        for consumer in reversed(self.consumers):
+            consumer.close()
+        if self.groups:
+            time.sleep(0.2)
+            self.admin.delete_groups(self.groups)
+        self.admin.delete_topics(self.topics)
 
 
-@pytest.fixture
-def group_factory(
-    topic_factory,
-    admin: KafkaAdminClient,
-    run_id: str,
-):
-    created: list[str] = []
-
-    def make(slug: str) -> str:
-        name = group_name(run_id, slug)
-        created.append(name)
-        return name
-
-    yield make
-    for name in reversed(created):
-        admin.delete_group(name)
+@pytest.fixture(scope="session")
+def settings() -> BrokerSettings:
+    return load_broker_settings()
 
 
-@pytest.fixture
-def topic(topic_factory, request) -> TopicSpec:
-    return topic_factory(request.node.name)
+@pytest.fixture(scope="session")
+def run_id() -> str:
+    return new_run_id()
 
 
-@pytest.fixture
-def group(group_factory, request) -> str:
-    return group_factory(request.node.name)
-
-
-@pytest.fixture
-def foreign_group(admin: KafkaAdminClient, run_id: str) -> str:
-    name = foreign_group_name(run_id)
-    yield name
-    admin.delete_group(name)
-
-
-@pytest.fixture
-def producer_factory(
-    connection: KafkaConnection,
-    topic_factory,
-):
-    clients: list[KafkaProducerClient] = []
-
-    def make(credentials: Credentials | None) -> KafkaProducerClient:
-        client = KafkaProducerClient(connection.producer_config(credentials))
-        clients.append(client)
-        return client
-
-    yield make
-    for client in reversed(clients):
-        client.close()
-
-
-@pytest.fixture
-def producer(
-    producer_factory,
-    producer_credentials: Credentials,
-) -> KafkaProducerClient:
-    return producer_factory(producer_credentials)
-
-
-@pytest.fixture
-def consumer_factory(
-    connection: KafkaConnection,
-    group_factory,
-    topic_factory,
-):
-    clients: list[KafkaConsumerClient] = []
-
-    def make(
-        credentials: Credentials | None,
-        group: str,
-        auto_offset_reset: str = "earliest",
-    ) -> KafkaConsumerClient:
-        client = KafkaConsumerClient(
-            connection.consumer_config(
-                credentials,
-                group,
-                auto_offset_reset=auto_offset_reset,
-            )
+@pytest.fixture(scope="session")
+def admin(settings: BrokerSettings) -> KafkaAdmin:
+    client = KafkaAdmin(settings)
+    try:
+        client.check_connection(timeout=5.0)
+    except Exception as exc:
+        pytest.fail(
+            "Redpanda недоступна на "
+            f"{settings.bootstrap_servers}: {exc}. "
+            "Подними её: docker compose up -d"
         )
-        clients.append(client)
-        return client
-
-    yield make
-    for client in reversed(clients):
-        client.close()
+    return client
 
 
 @pytest.fixture
-def consumer(
-    consumer_factory,
-    consumer_credentials: Credentials,
-    group: str,
-) -> KafkaConsumerClient:
-    return consumer_factory(consumer_credentials, group)
+def resources(
+    admin: KafkaAdmin,
+    settings: BrokerSettings,
+    run_id: str,
+    request: pytest.FixtureRequest,
+):
+    tracker = ResourceTracker(
+        admin, settings, run_id, slugify_test_name(request.node.name)
+    )
+    yield tracker
+    tracker.cleanup()
 
 
 @pytest.fixture
-def publish(producer: KafkaProducerClient) -> PublishSteps:
-    return PublishSteps(producer)
+def topic(resources: ResourceTracker) -> TopicSpec:
+    return resources.create_topic()
 
 
 @pytest.fixture
-def consume(consumer: KafkaConsumerClient) -> ConsumeSteps:
-    return ConsumeSteps(consumer)
+def events() -> EventFactory:
+    return EventFactory()
 
 
 @pytest.fixture
-def offsets(admin: KafkaAdminClient) -> OffsetSteps:
+def open_producer(
+    resources: ResourceTracker, settings: BrokerSettings
+) -> Callable[..., PublishSteps]:
+    def opener(role: str = "producer", **overrides: object) -> PublishSteps:
+        credential = settings.credentials.for_role(role)
+        producer = KafkaProducer(credential, settings, **overrides)
+        return resources.track_producer(PublishSteps(producer))
+
+    return opener
+
+
+@pytest.fixture
+def publish(open_producer: Callable[..., PublishSteps]) -> PublishSteps:
+    return open_producer("producer")
+
+
+@pytest.fixture
+def open_consumer(
+    resources: ResourceTracker, settings: BrokerSettings
+) -> Callable[..., ConsumeSteps]:
+    def opener(
+        *,
+        role: str = "consumer",
+        group_id: str | None = None,
+        auto_offset_reset: str = "earliest",
+        **overrides: object,
+    ) -> ConsumeSteps:
+        group = resources.track_group(
+            group_id or resources.new_group("test")
+        )
+        credential = settings.credentials.for_role(role)
+        client = KafkaConsumer(
+            credential,
+            settings,
+            group_id=group,
+            auto_offset_reset=auto_offset_reset,
+            **overrides,
+        )
+        return resources.track_consumer(ConsumeSteps(client))
+
+    return opener
+
+
+@pytest.fixture
+def consume(open_consumer: Callable[..., ConsumeSteps]) -> ConsumeSteps:
+    return open_consumer()
+
+
+@pytest.fixture
+def offsets(admin: KafkaAdmin) -> OffsetSteps:
     return OffsetSteps(admin)
 
 
 @pytest.fixture
-def access(connection: KafkaConnection) -> AccessSteps:
-    return AccessSteps(connection)
-
-
-@pytest.fixture
-def pipeline(
-    publish: PublishSteps,
-    consume: ConsumeSteps,
-    offsets: OffsetSteps,
-) -> PipelineSteps:
-    return PipelineSteps(publish, consume, offsets)
-
-
-@pytest.fixture
-def telemetry_topic() -> str:
-    return "telemetry.runs"
+def access(settings: BrokerSettings) -> AccessSteps:
+    return AccessSteps(settings)

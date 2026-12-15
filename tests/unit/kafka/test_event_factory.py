@@ -8,10 +8,10 @@ def test_minimal_envelope_has_mandatory_fields_and_no_research_id():
     event = EventFactory("run-1").minimal()
     payload = event.to_dict()
 
-    assert payload["schema_version"] == "1.0"
+    assert payload["schema_version"] == 1
     assert payload["event_id"]
     assert payload["occurred_at"]
-    assert payload["producer"] == "pytest"
+    assert payload["producer"] == "metacritic-research"
     assert payload["run_id"] == "run-1"
     assert payload["event_type"] == "run"
     assert "research_id" not in payload

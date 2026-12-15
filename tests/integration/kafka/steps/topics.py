@@ -1,27 +1,21 @@
 from __future__ import annotations
 
-from ..clients.admin import KafkaAdminClient
-from ..data.topics import TopicSpec, topic_name
+from ..clients.admin import KafkaAdmin
+from ..data.topics import TopicSpec
 
 
 class TopicSteps:
-    def __init__(self, admin: KafkaAdminClient, run_id: str) -> None:
-        self.admin = admin
-        self.run_id = run_id
+    def __init__(self, admin: KafkaAdmin) -> None:
+        self._admin = admin
 
-    def create(self, slug: str, partitions: int = 2) -> TopicSpec:
-        spec = TopicSpec(name=topic_name(self.run_id, slug), partitions=partitions)
-        self.admin.create_topic(spec)
+    def create(self, *, name: str, partitions: int = 2) -> TopicSpec:
+        spec = TopicSpec(
+            name=name,
+            partitions=partitions,
+            replication_factor=1,
+        )
+        self._admin.create_topic(spec)
         return spec
 
-    def delete(self, spec: TopicSpec) -> None:
-        self.admin.delete_topic(spec.name)
-
-    def partition_ids(self, spec: TopicSpec) -> list[int]:
-        return spec.partition_ids
-
-    def end_offsets(self, spec: TopicSpec) -> dict[int, int]:
-        return self.admin.end_offsets(spec.name, spec.partition_ids)
-
-    def earliest_offsets(self, spec: TopicSpec) -> dict[int, int]:
-        return self.admin.earliest_offsets(spec.name, spec.partition_ids)
+    def delete(self, name: str) -> None:
+        self._admin.delete_topics([name])

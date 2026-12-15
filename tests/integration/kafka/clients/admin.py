@@ -1,251 +1,116 @@
 from __future__ import annotations
 
-import time
-from concurrent.futures import Future
-from typing import Iterable
-
-from confluent_kafka import (
-    ConsumerGroupTopicPartitions,
-    KafkaException,
-    TopicPartition,
-)
-from confluent_kafka import KafkaError
+from confluent_kafka import ConsumerGroupTopicPartitions, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
 
 from ..data.topics import TopicSpec
-from .errors import (
-    KafkaClientError,
-    KafkaFailure,
-    failure_from_error,
-    failure_from_exception,
-)
+from .config import BrokerSettings, admin_config
+from .errors import KafkaOperationError, error_name, operation_error
 
 
-class KafkaAdminClient:
-    def __init__(self, config: dict) -> None:
-        self._admin = AdminClient(config)
-
-    def _wait_future(
-        self,
-        future: Future,
-        timeout: float,
-        *,
-        ignore_codes: Iterable[int] = (),
-    ):
-        try:
-            return future.result(timeout=timeout)
-        except KafkaException as exc:
-            failure = failure_from_exception(exc)
-            if failure.code in set(ignore_codes):
-                return None
-            raise KafkaClientError(failure) from exc
-
-    def create_topic(self, spec: TopicSpec, timeout: float = 10.0) -> None:
-        new_topic = NewTopic(
-            spec.name,
-            num_partitions=spec.partitions,
-            replication_factor=spec.replication_factor,
-            config=spec.config,
+class KafkaAdmin:
+    def __init__(self, settings: BrokerSettings) -> None:
+        self._settings = settings
+        self._admin = AdminClient(
+            admin_config(settings.credentials.admin, settings)
         )
-        futures = self._admin.create_topics([new_topic], request_timeout=timeout)
-        for future in futures.values():
-            self._wait_future(
-                future,
-                timeout,
-                ignore_codes=(KafkaError.TOPIC_ALREADY_EXISTS,),
-            )
-        self.wait_topic(spec, timeout=timeout)
 
-    def delete_topic(self, name: str, timeout: float = 10.0) -> None:
-        if not name.startswith("test."):
-            raise ValueError(f"refusing to delete non-test topic: {name}")
-        futures = self._admin.delete_topics([name], request_timeout=timeout)
-        for future in futures.values():
-            self._wait_future(
-                future,
-                timeout,
-                ignore_codes=(KafkaError.UNKNOWN_TOPIC_OR_PART,),
-            )
-
-    def list_topics(self, timeout: float = 5.0) -> set[str]:
-        metadata = self._admin.list_topics(timeout=timeout)
+    def check_connection(self, timeout: float = 5.0) -> set[str]:
+        try:
+            metadata = self._admin.list_topics(timeout=timeout)
+        except KafkaException as exc:
+            raise operation_error(exc) from exc
         return set(metadata.topics)
 
-    def wait_topic(self, spec: TopicSpec, timeout: float = 10.0) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            metadata = self._admin.list_topics(timeout=min(2.0, timeout))
-            topic = metadata.topics.get(spec.name)
-            if topic is not None:
-                if topic.error is not None:
-                    failure = failure_from_error(topic.error)
-                    if failure and failure.code == KafkaError.UNKNOWN_TOPIC_OR_PART:
-                        time.sleep(0.1)
-                        continue
-                    if failure:
-                        raise KafkaClientError(failure)
-                if len(topic.partitions) >= spec.partitions:
-                    return
-            time.sleep(0.1)
-        raise TimeoutError(
-            f"topic {spec.name} did not become ready with {spec.partitions} partitions"
+    def create_topic(self, spec: TopicSpec) -> None:
+        futures = self._admin.create_topics(
+            [
+                NewTopic(
+                    spec.name,
+                    num_partitions=spec.partitions,
+                    replication_factor=spec.replication_factor,
+                )
+            ]
         )
+        try:
+            futures[spec.name].result(timeout=10)
+        except KafkaException as exc:
+            raise operation_error(exc) from exc
 
-    def partition_ids(self, topic: str, timeout: float = 5.0) -> list[int]:
-        metadata = self._admin.list_topics(timeout=timeout)
-        topic_metadata = metadata.topics.get(topic)
-        if topic_metadata is None or topic_metadata.error is not None:
-            failure = failure_from_error(topic_metadata.error) if topic_metadata else None
-            raise KafkaClientError(
-                failure or KafkaFailure(code=None, name="UNKNOWN_TOPIC", text=topic)
-            )
-        return sorted(topic_metadata.partitions)
+    def delete_topics(self, names: list[str]) -> None:
+        if not names:
+            return
+        try:
+            futures = self._admin.delete_topics(list(names))
+        except KafkaException:
+            return
+        for future in futures.values():
+            try:
+                future.result(timeout=10)
+            except Exception:
+                pass
 
-    def _list_offsets(
-        self,
-        topic: str,
-        partitions: Iterable[int],
-        spec_factory,
-        timeout: float = 5.0,
-    ) -> dict[int, int]:
-        request = {
-            TopicPartition(topic, partition): spec_factory()
-            for partition in partitions
+    def delete_group(self, group_id: str) -> None:
+        try:
+            future = self._admin.delete_consumer_groups([group_id])[group_id]
+            future.result(timeout=10)
+        except Exception:
+            pass
+
+    def delete_groups(self, group_ids: list[str]) -> None:
+        for group_id in group_ids:
+            self.delete_group(group_id)
+
+    def _offsets(self, topic: str, partitions: int, spec: OffsetSpec) -> dict[int, int]:
+        requests = {
+            TopicPartition(topic, partition): spec
+            for partition in range(partitions)
         }
-        futures = self._admin.list_offsets(request, request_timeout=timeout)
-        result: dict[int, int] = {}
-        for topic_partition, future in futures.items():
-            value = self._wait_future(future, timeout)
-            if value is None:
-                continue
-            result[topic_partition.partition] = int(value.offset)
-        return result
+        try:
+            futures = self._admin.list_offsets(requests, request_timeout=10)
+            return {
+                tp.partition: future.result(timeout=10).offset
+                for tp, future in futures.items()
+            }
+        except KafkaException as exc:
+            raise operation_error(exc) from exc
 
-    def end_offsets(
-        self,
-        topic: str,
-        partitions: Iterable[int],
-        timeout: float = 5.0,
-    ) -> dict[int, int]:
-        return self._list_offsets(topic, partitions, OffsetSpec.latest, timeout)
+    def end_offsets(self, topic: str, partitions: int = 2) -> dict[int, int]:
+        return self._offsets(topic, partitions, OffsetSpec.latest())
 
-    def earliest_offsets(
-        self,
-        topic: str,
-        partitions: Iterable[int],
-        timeout: float = 5.0,
-    ) -> dict[int, int]:
-        return self._list_offsets(topic, partitions, OffsetSpec.earliest, timeout)
+    def start_offsets(self, topic: str, partitions: int = 2) -> dict[int, int]:
+        return self._offsets(topic, partitions, OffsetSpec.earliest())
 
     def committed_offsets(
-        self,
-        group: str,
-        topic: str,
-        partitions: Iterable[int],
-        timeout: float = 5.0,
+        self, group_id: str, topic: str, partitions: int = 2
     ) -> dict[int, int]:
-        request = [
-            ConsumerGroupTopicPartitions(
-                group,
-                [TopicPartition(topic, partition) for partition in partitions],
-            )
+        topic_partitions = [
+            TopicPartition(topic, partition) for partition in range(partitions)
         ]
-        futures = self._admin.list_consumer_group_offsets(
-            request,
-            request_timeout=timeout,
-        )
-        result: dict[int, int] = {}
-        for future in futures.values():
-            value = self._wait_future(future, timeout)
-            if value is None:
-                continue
-            for topic_partition in value.topic_partitions or []:
-                if topic_partition.error is not None:
-                    failure = failure_from_error(topic_partition.error)
-                    if failure:
-                        raise KafkaClientError(failure)
-                result[topic_partition.partition] = int(topic_partition.offset)
-        return result
-
-    def reset_offsets(
-        self,
-        group: str,
-        topic: str,
-        partitions: Iterable[int],
-        target: str | dict[int, int],
-        timeout: float = 10.0,
-    ) -> dict[int, int]:
-        partition_list = list(partitions)
-        if target == "earliest":
-            offsets = {partition: 0 for partition in partition_list}
-        elif target == "latest":
-            offsets = self.end_offsets(topic, partition_list, timeout=timeout)
-        elif isinstance(target, dict):
-            offsets = dict(target)
-        else:
-            raise ValueError(f"unsupported reset target: {target}")
-
-        request = [
-            ConsumerGroupTopicPartitions(
-                group,
-                [
-                    TopicPartition(topic, partition, offset)
-                    for partition, offset in offsets.items()
-                ],
-            )
-        ]
-        futures = self._admin.alter_consumer_group_offsets(
-            request,
-            request_timeout=timeout,
-        )
-        for future in futures.values():
-            value = self._wait_future(future, timeout)
-            if value is None:
-                continue
-            for topic_partition in value.topic_partitions or []:
-                if topic_partition.error is not None:
-                    failure = failure_from_error(topic_partition.error)
-                    if failure:
-                        raise KafkaClientError(failure)
-        return offsets
-
-    def wait_committed_offset(
-        self,
-        group: str,
-        topic: str,
-        partition: int,
-        expected: int,
-        timeout: float = 10.0,
-    ) -> int:
-        deadline = time.monotonic() + timeout
-        current = -1
-        while time.monotonic() < deadline:
-            current = self.committed_offsets(
-                group,
-                topic,
-                [partition],
-                timeout=min(2.0, timeout),
-            ).get(partition, -1)
-            if current == expected:
-                return current
-            time.sleep(0.1)
-        return current
-
-    def delete_group(self, group: str, timeout: float = 5.0) -> None:
         try:
-            futures = self._admin.delete_consumer_groups(
-                [group],
-                request_timeout=timeout,
-            )
-            for future in futures.values():
-                self._wait_future(
-                    future,
-                    timeout,
-                    ignore_codes=(
-                        KafkaError.GROUP_ID_NOT_FOUND,
-                        KafkaError.GROUP_AUTHORIZATION_FAILED,
-                    ),
-                )
+            future = self._admin.list_consumer_group_offsets(
+                [ConsumerGroupTopicPartitions(group_id, topic_partitions)]
+            )[group_id]
+            result = future.result(timeout=10)
         except Exception:
-            # Cleanup не должен маскировать результат теста.
-            return
+            return {}
+        return {
+            tp.partition: tp.offset
+            for tp in result.topic_partitions
+            if tp.offset is not None and tp.offset >= 0
+        }
+
+    def set_group_offsets(
+        self, group_id: str, topic: str, offsets: dict[int, int]
+    ) -> None:
+        topic_partitions = [
+            TopicPartition(topic, partition, offset)
+            for partition, offset in sorted(offsets.items())
+        ]
+        try:
+            future = self._admin.alter_consumer_group_offsets(
+                [ConsumerGroupTopicPartitions(group_id, topic_partitions)]
+            )[group_id]
+            future.result(timeout=10)
+        except KafkaException as exc:
+            raise KafkaOperationError(error_name(exc), str(exc)) from exc

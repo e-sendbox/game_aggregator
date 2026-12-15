@@ -147,29 +147,27 @@ tests/
 │   │   └── fixtures/           — реальные HTML-файлы для тестов
 │   └── kafka/                  — быстрые тесты без брокера: фабрики, дедуп, конфиг
 ├── integration/
-│   ├── conftest.py             — env, run_id, проверка здоровья брокера
+│   ├── conftest.py             — маркер integration для тестов в tests/integration
 │   └── kafka/
-│       ├── conftest.py         — фикстуры admin/producer/consumer, топики и группы
+│       ├── conftest.py         — env, credentials, фикстуры admin/producer/consumer, topic и group factory с очисткой
 │       ├── clients/            — API Object: обёртки над confluent-kafka
-│       │   ├── config.py       — bootstrap + SASL/SCRAM
+│       │   ├── config.py       — bootstrap + SASL/SCRAM, producer/consumer/admin конфиги
 │       │   ├── errors.py       — KafkaError -> стабильные имена
 │       │   ├── admin.py        — AdminClient: топики, группы, офсеты
 │       │   ├── producer.py     — Producer: публикация и delivery reports
-│       │   └── consumer.py     — Consumer: poll, seek, commit
+│       │   └── consumer.py     — Consumer: poll, seek, commit, direct fetch без группы
 │       ├── steps/              — Service Object: бизнес-шаги
 │       │   ├── topics.py       — создание и удаление test.* топиков
 │       │   ├── publish.py      — публикация событий и дублей
-│       │   ├── consume.py      — чтение и дедупликация по event_id
-│       │   ├── offsets.py      — commit, lag, reset offsets
-│       │   ├── access.py       — проверки SASL и ACL
-│       │   └── pipeline.py     — publish -> consume -> commit
+│       │   ├── consume.py      — чтение, дедупликация по event_id, commit
+│       │   ├── offsets.py      — lag, reset offsets
+│       │   └── access.py       — проверки SASL и ACL
 │       ├── data/               — Builder/Factory: тестовые данные
-│       │   ├── envelope.py     — EventEnvelope
-│       │   ├── factories.py    — EventFactory
-│       │   ├── credentials.py  — Credentials + env
-│       │   └── topics.py       — TopicSpec и имена
-│       ├── test_publish.py     — T-001–T-008
-│       ├── test_dedup.py       — T-009
+│       │   ├── envelope.py     — EventEnvelope, типы событий
+│       │   ├── factories.py    — EventFactory, headers
+│       │   ├── credentials.py  — Credentials, загрузка .env
+│       │   └── topics.py       — TopicSpec, имена топиков и групп
+│       ├── test_publish.py     — T-001–T-009
 │       ├── test_consume.py     — T-010–T-018
 │       ├── test_offsets_lag.py — T-019–T-025
 │       └── test_auth_acl.py    — T-026–T-036

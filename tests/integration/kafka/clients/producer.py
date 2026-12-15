@@ -1,117 +1,189 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
 
-from confluent_kafka import KafkaError, Producer
+from confluent_kafka import Producer
 
-from .errors import KafkaFailure, failure_from_error, failure_from_exception
-
-
-@dataclass
-class Delivery:
-    ok: bool = False
-    topic: str | None = None
-    partition: int | None = None
-    offset: int | None = None
-    failure: KafkaFailure | None = None
-
-    @property
-    def error_name(self) -> str | None:
-        return self.failure.name if self.failure else None
-
-    @property
-    def error_code(self) -> int | None:
-        return self.failure.code if self.failure else None
-
-    @property
-    def error_text(self) -> str | None:
-        return self.failure.text if self.failure else None
+from ..data.credentials import Credential
+from ..data.envelope import EventEnvelope
+from .config import BrokerSettings, producer_config
+from .errors import error_name, error_text
 
 
 @dataclass(frozen=True)
-class MessageSpec:
-    topic: str
-    value: bytes
-    key: bytes | str | None = None
-    headers: list[tuple[str, bytes | str | None]] | None = None
+class DeliveryResult:
+    ok: bool
     partition: int | None = None
+    offset: int | None = None
+    error_name: str | None = None
+    error_text: str | None = None
 
 
-def _normalize_key(key: bytes | str | None) -> bytes | None:
-    if key is None or isinstance(key, bytes):
-        return key
-    return key.encode("utf-8")
-
-
-def _normalize_headers(
-    headers: Iterable[tuple[str, bytes | str | None]] | None,
-) -> list[tuple[str, bytes | None]] | None:
-    if headers is None:
-        return None
-    result: list[tuple[str, bytes | None]] = []
-    for name, value in headers:
-        if isinstance(value, str):
-            value = value.encode("utf-8")
-        result.append((name, value))
-    return result
-
-
-class KafkaProducerClient:
-    def __init__(self, config: dict) -> None:
-        self._producer = Producer(config)
-
-    def send(self, message: MessageSpec, timeout: float = 10.0) -> Delivery:
-        return self.send_many([message], timeout=timeout)[0]
-
-    def send_many(
+class KafkaProducer:
+    def __init__(
         self,
-        messages: Iterable[MessageSpec],
+        credential: Credential,
+        settings: BrokerSettings,
+        **overrides: object,
+    ) -> None:
+        self._producer = Producer(
+            producer_config(credential, settings, **overrides)
+        )
+
+    def _value_bytes(self, event: EventEnvelope | bytes | str) -> bytes:
+        if isinstance(event, EventEnvelope):
+            return event.to_bytes()
+        if isinstance(event, str):
+            return event.encode("utf-8")
+        if isinstance(event, bytes):
+            return event
+        raise TypeError(f"unsupported event value: {type(event).__name__}")
+
+    def _headers(
+        self,
+        headers: list[tuple[str, bytes | str | None]] | None,
+    ) -> list[tuple[str, bytes | None]] | None:
+        if headers is None:
+            return None
+        normalized: list[tuple[str, bytes | None]] = []
+        for name, value in headers:
+            if isinstance(value, str):
+                value = value.encode("utf-8")
+            normalized.append((name, value))
+        return normalized
+
+    def _key(self, key: bytes | str | None) -> bytes | None:
+        if isinstance(key, str):
+            return key.encode("utf-8")
+        return key
+
+    def publish(
+        self,
+        topic: str,
+        event: EventEnvelope | bytes | str,
+        *,
+        key: bytes | str | None = None,
+        headers: list[tuple[str, bytes | str | None]] | None = None,
+        partition: int | None = None,
         timeout: float = 10.0,
-    ) -> list[Delivery]:
-        results: list[Delivery] = []
-        for message in messages:
-            result = Delivery(topic=message.topic, partition=message.partition)
+    ) -> DeliveryResult:
+        outcomes: list[DeliveryResult] = []
 
-            def on_delivery(err, msg, result=result) -> None:
-                if err is not None:
-                    result.ok = False
-                    result.failure = failure_from_error(err)
-                    return
-                result.ok = True
-                result.topic = msg.topic()
-                result.partition = msg.partition()
-                result.offset = msg.offset()
-
-            kwargs = {
-                "topic": message.topic,
-                "value": message.value,
-                "key": _normalize_key(message.key),
-                "headers": _normalize_headers(message.headers),
-                "on_delivery": on_delivery,
-            }
-            if message.partition is not None:
-                kwargs["partition"] = message.partition
-            try:
-                self._producer.produce(**kwargs)
-            except Exception as exc:
-                result.ok = False
-                result.failure = failure_from_exception(exc)
-            results.append(result)
-            self._producer.poll(0)
-
-        remaining = self._producer.flush(timeout)
-        for result in results:
-            if not result.ok and result.failure is None:
-                result.failure = KafkaFailure(
-                    code=KafkaError._MSG_TIMED_OUT,
-                    name="MESSAGE_TIMED_OUT",
-                    text=f"{remaining} message(s) not delivered",
+        def on_delivery(err, msg) -> None:
+            if err is not None:
+                outcomes.append(
+                    DeliveryResult(
+                        ok=False,
+                        error_name=error_name(err),
+                        error_text=error_text(err),
+                    )
                 )
-        return results
+            else:
+                outcomes.append(
+                    DeliveryResult(
+                        ok=True,
+                        partition=msg.partition(),
+                        offset=msg.offset(),
+                    )
+                )
 
-    def flush(self, timeout: float = 10.0) -> int:
-        return self._producer.flush(timeout)
+        kwargs: dict[str, object] = {}
+        key_bytes = self._key(key)
+        if key_bytes is not None:
+            kwargs["key"] = key_bytes
+        header_values = self._headers(headers)
+        if header_values is not None:
+            kwargs["headers"] = header_values
+        if partition is not None:
+            kwargs["partition"] = partition
+
+        try:
+            self._producer.produce(
+                topic,
+                value=self._value_bytes(event),
+                callback=on_delivery,
+                **kwargs,
+            )
+        except Exception as exc:
+            return DeliveryResult(
+                ok=False,
+                error_name=error_name(exc),
+                error_text=error_text(exc),
+            )
+        self._producer.flush(timeout)
+        if outcomes:
+            return outcomes[0]
+        return DeliveryResult(
+            ok=False,
+            error_name="_MSG_TIMED_OUT",
+            error_text="delivery callback was not called",
+        )
+
+    def publish_many(
+        self,
+        topic: str,
+        events: list[EventEnvelope | bytes | str],
+        *,
+        keys: list[bytes | str | None] | None = None,
+        headers: list[tuple[str, bytes | str | None]] | None = None,
+        partitions: list[int | None] | None = None,
+        timeout: float = 15.0,
+    ) -> list[DeliveryResult]:
+        outcomes: list[DeliveryResult | None] = [None] * len(events)
+
+        for index, event in enumerate(events):
+            def on_delivery(err, msg, slot: int = index) -> None:
+                if err is not None:
+                    outcomes[slot] = DeliveryResult(
+                        ok=False,
+                        error_name=error_name(err),
+                        error_text=error_text(err),
+                    )
+                else:
+                    outcomes[slot] = DeliveryResult(
+                        ok=True,
+                        partition=msg.partition(),
+                        offset=msg.offset(),
+                    )
+
+            kwargs: dict[str, object] = {}
+            key_bytes = self._key(keys[index] if keys is not None else None)
+            if key_bytes is not None:
+                kwargs["key"] = key_bytes
+            header_values = self._headers(headers)
+            if header_values is not None:
+                kwargs["headers"] = header_values
+            partition = partitions[index] if partitions is not None else None
+            if partition is not None:
+                kwargs["partition"] = partition
+            try:
+                self._producer.produce(
+                    topic,
+                    value=self._value_bytes(event),
+                    callback=on_delivery,
+                    **kwargs,
+                )
+            except Exception as exc:
+                outcomes[index] = DeliveryResult(
+                    ok=False,
+                    error_name=error_name(exc),
+                    error_text=error_text(exc),
+                )
+
+        self._producer.flush(timeout)
+        return [
+            outcome
+            if outcome is not None
+            else DeliveryResult(
+                ok=False,
+                error_name="_MSG_TIMED_OUT",
+                error_text="delivery callback was not called",
+            )
+            for outcome in outcomes
+        ]
 
     def close(self) -> None:
-        self._producer.flush(5.0)
+        try:
+            self._producer.flush(5)
+        except Exception:
+            pass

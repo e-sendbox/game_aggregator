@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from ..clients.consumer import ConsumedMessage, KafkaConsumerClient
+from ..clients.consumer import ConsumedMessage, KafkaConsumer
 
 
-@dataclass
+@dataclass(frozen=True)
 class DedupResult:
-    processed: list[ConsumedMessage] = field(default_factory=list)
-    seen: int = 0
-    unique: int = 0
+    processed: list[ConsumedMessage]
+    duplicates: list[ConsumedMessage]
+    unique_event_ids: set[str]
+    committed_offsets: dict[int, int]
 
 
 class DedupCache:
@@ -29,108 +29,101 @@ class DedupCache:
 
 
 class ConsumeSteps:
-    def __init__(self, consumer: KafkaConsumerClient) -> None:
-        self.consumer = consumer
+    def __init__(self, consumer: KafkaConsumer) -> None:
+        self._consumer = consumer
+        self.group_id = consumer.group_id
 
-    def assign_beginning(self, topic: str, partitions: list[int]) -> None:
-        self.consumer.assign(topic, partitions)
-
-    def assign_end(self, topic: str, end_offsets: dict[int, int]) -> None:
-        self.consumer.assign(topic, end_offsets.keys(), offsets=end_offsets)
-
-    def assign_offset(self, topic: str, partition: int, offset: int) -> None:
-        self.consumer.assign(topic, [partition], offsets={partition: offset})
-
-    def subscribe(self, topic: str) -> None:
-        self.consumer.subscribe([topic])
-
-    def poll_many(
+    def from_beginning(
         self,
-        limit: int,
-        timeout: float = 10.0,
-        idle_timeout: float = 0.5,
+        topic: str,
+        *,
+        expected: int | None = None,
+        timeout: float = 5.0,
     ) -> list[ConsumedMessage]:
-        return self.consumer.poll_many(limit, timeout=timeout, idle_timeout=idle_timeout)
+        self._consumer.assign_all(topic)
+        return self._consumer.read_messages(
+            max_messages=expected, timeout=timeout
+        )
 
-    def read_until(
+    def from_end(
         self,
-        expected: int,
-        timeout: float = 10.0,
-        idle_timeout: float = 0.5,
+        topic: str,
+        *,
+        expected: int | None = None,
+        timeout: float = 5.0,
     ) -> list[ConsumedMessage]:
-        return self.poll_many(expected, timeout=timeout, idle_timeout=idle_timeout)
+        self._consumer.assign_all(topic)
+        return self._consumer.read_messages(
+            max_messages=expected, timeout=timeout
+        )
 
-    def read_limit(
-        self,
-        limit: int,
-        timeout: float = 10.0,
-        idle_timeout: float = 0.5,
-    ) -> list[ConsumedMessage]:
-        return self.poll_many(limit, timeout=timeout, idle_timeout=idle_timeout)
-
-    def read_from_offset(
+    def from_offset(
         self,
         topic: str,
         partition: int,
         offset: int,
-        limit: int = 1000,
-        timeout: float = 10.0,
-        idle_timeout: float = 0.5,
+        *,
+        expected: int | None = None,
+        timeout: float = 5.0,
     ) -> list[ConsumedMessage]:
-        self.assign_offset(topic, partition, offset)
-        return self.poll_many(limit, timeout=timeout, idle_timeout=idle_timeout)
+        return self._consumer.read_from_offset(
+            topic,
+            partition,
+            offset,
+            max_messages=expected,
+            timeout=timeout,
+        )
 
-    def read_empty(
+    def limited(
         self,
         topic: str,
-        partitions: list[int],
-        timeout: float = 2.0,
-    ) -> tuple[list[ConsumedMessage], float]:
-        self.assign_beginning(topic, partitions)
-        return self._read_empty_current(timeout)
+        limit: int,
+        *,
+        timeout: float = 5.0,
+    ) -> list[ConsumedMessage]:
+        self._consumer.assign_all(topic)
+        return self._consumer.read_messages(
+            max_messages=limit, timeout=timeout
+        )
 
-    def read_empty_at(
+    def all_partitions(
         self,
         topic: str,
-        offsets: dict[int, int],
-        timeout: float = 2.0,
-    ) -> tuple[list[ConsumedMessage], float]:
-        self.assign_end(topic, offsets)
-        return self._read_empty_current(timeout)
+        *,
+        expected: int | None = None,
+        timeout: float = 5.0,
+    ) -> list[ConsumedMessage]:
+        self._consumer.assign_all(topic)
+        return self._consumer.read_messages(
+            max_messages=expected, timeout=timeout
+        )
 
-    def _read_empty_current(
-        self,
-        timeout: float,
-    ) -> tuple[list[ConsumedMessage], float]:
-        started = time.monotonic()
-        messages: list[ConsumedMessage] = []
-        deadline = started + timeout
-        while time.monotonic() < deadline:
-            message = self.consumer.poll(max(0.01, deadline - time.monotonic()))
-            if message is not None:
-                messages.append(message)
-                break
-        return messages, time.monotonic() - started
+    def commit(self, messages: list[ConsumedMessage]) -> dict[int, int]:
+        return self._consumer.commit(messages)
 
-    def commit(self) -> None:
-        self.consumer.commit()
-
-    def committed(self, topic: str, partitions: list[int]) -> dict[int, int]:
-        return self.consumer.committed(topic, partitions)
-
-    def close(self) -> None:
-        self.consumer.close()
-
-    def process_with_dedup(
+    def deduplicate(
         self,
         messages: list[ConsumedMessage],
         cache: DedupCache | None = None,
     ) -> DedupResult:
         cache = cache or DedupCache()
-        result = DedupResult(seen=len(messages))
+        processed: list[ConsumedMessage] = []
+        duplicates: list[ConsumedMessage] = []
+        unique_ids: set[str] = set()
         for message in messages:
-            event_id = str(message.event.to_dict()["event_id"])
-            if cache.add(event_id):
-                result.processed.append(message)
-        result.unique = len(result.processed)
-        return result
+            event_id = message.event().event_id
+            if not cache.add(event_id):
+                duplicates.append(message)
+                continue
+            unique_ids.add(event_id)
+            processed.append(message)
+        committed = self._consumer.commit(messages)
+        return DedupResult(
+            processed=processed,
+            duplicates=duplicates,
+            unique_event_ids=unique_ids,
+            committed_offsets=committed,
+        )
+
+    def close(self) -> None:
+        self._consumer.close()

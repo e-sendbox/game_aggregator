@@ -1,190 +1,207 @@
 from __future__ import annotations
 
-import pytest
+import time
 
-from tests.integration.kafka.data.factories import EVENT_TYPES
-from tests.integration.kafka.steps.consume import ConsumeSteps
+import pytest
+from qase.pytest import qase
+
+from tests.integration.kafka.data.envelope import EVENT_TYPES
 
 pytestmark = [pytest.mark.integration, pytest.mark.kafka]
 
 
-def _assert_deliveries_ok(deliveries) -> None:
-    for delivery in deliveries:
-        assert delivery.ok, (
-            f"delivery failed: {delivery.error_name}: {delivery.error_text}"
-        )
+def _messages_for_partition(messages, partition):
+    return sorted(
+        (message for message in messages if message.partition == partition),
+        key=lambda message: message.offset,
+    )
 
 
-# T-010,functional,A-03,S-02,D-02,"G-02,G-04","A-03;S-02;D-02;G-02,G-04",P0,Чтение с начала отдаёт весь топик в порядке офсетов,planned
+def _expected_ids(events, partitions, partition):
+    return [
+        event.event_id
+        for event, event_partition in zip(events, partitions)
+        if event_partition == partition
+    ]
+
+
+@qase.id(46)
 @pytest.mark.p0
-def test_t010_read_from_beginning(topic, events, publish, consume):
-    batch = events.batch(6)
-    _assert_deliveries_ok(publish.batch(topic.name, batch))
-
-    consume.assign_beginning(topic.name, topic.partition_ids)
-    messages = consume.read_until(len(batch))
-    assert len(messages) == len(batch)
-    assert {message.event.event_id for message in messages} == {
-        event.event_id for event in batch
-    }
-    for message in messages:
-        original = next(
-            event for event in batch if event.event_id == message.event.event_id
-        )
-        assert message.event.to_dict() == original.to_dict()
-    for partition in {message.partition for message in messages}:
-        offsets = [
-            message.offset for message in messages if message.partition == partition
-        ]
-        assert offsets == sorted(offsets)
-        assert min(offsets) == 0
-
-
-# T-011,functional,A-03,S-07,D-04,"G-04,G-13","A-03;S-07;D-04;G-04,G-13",P0,После сброса на earliest чтение с начала повторяет события,planned
-@pytest.mark.p0
-def test_t011_read_from_beginning_after_earliest_reset(
-    topic,
-    events,
-    publish,
-    offsets,
-    consumer_factory,
-    consumer_credentials,
-    group,
+def test_t010_read_from_beginning_returns_all_events_in_offset_order(
+    topic, events, publish, consume
 ):
-    batch = events.batch(5)
-    _assert_deliveries_ok(publish.batch(topic.name, batch, key="same-key"))
+    batch = events.batch(8)
+    partitions = [0, 0, 0, 0, 1, 1, 1, 1]
+    deliveries = publish.batch(topic.name, batch, partitions=partitions)
+    assert all(delivery.ok for delivery in deliveries), deliveries
 
-    first = ConsumeSteps(consumer_factory(consumer_credentials, group))
-    first.subscribe(topic.name)
-    assert len(first.read_until(len(batch))) == len(batch)
-    first.commit()
+    messages = consume.from_beginning(topic.name, expected=len(batch))
+    assert len(messages) == len(batch)
+    assert {message.partition for message in messages} == {0, 1}
+    by_id = {event.event_id: event for event in batch}
+    for partition in (0, 1):
+        partition_messages = _messages_for_partition(messages, partition)
+        expected_ids = _expected_ids(batch, partitions, partition)
+        assert [m.offset for m in partition_messages] == list(range(len(expected_ids)))
+        assert [m.event().event_id for m in partition_messages] == expected_ids
+        assert all(m.event() == by_id[m.event().event_id] for m in partition_messages)
+
+
+@qase.id(47)
+@pytest.mark.p0
+def test_t011_reset_earliest_repeats_events_from_offset_zero(topic, events, publish, open_consumer, offsets):
+    batch = events.batch(6)
+    partitions = [0, 1, 0, 1, 0, 1]
+    deliveries = publish.batch(topic.name, batch, partitions=partitions)
+    assert all(delivery.ok for delivery in deliveries), deliveries
+
+    first = open_consumer()
+    group_id = first.group_id
+    messages = first.from_beginning(topic.name, expected=len(batch))
+    first.commit(messages)
     first.close()
 
-    reset = offsets.reset(group, topic.name, topic.partition_ids, "earliest")
-    assert reset == {partition: 0 for partition in topic.partition_ids}
-
-    second = ConsumeSteps(consumer_factory(consumer_credentials, group))
-    second.subscribe(topic.name)
-    messages = second.read_until(len(batch))
-    assert len(messages) == len(batch)
-    assert {message.event.event_id for message in messages} == {
-        event.event_id for event in batch
-    }
-    for partition in {message.partition for message in messages}:
-        partition_offsets = [
-            message.offset for message in messages if message.partition == partition
-        ]
-        assert min(partition_offsets) == 0
+    offsets.reset(topic.name, group_id, "earliest")
+    second = open_consumer(group_id=group_id)
+    repeated = second.from_beginning(topic.name, expected=len(batch))
+    assert len(repeated) == len(batch)
+    for partition in (0, 1):
+        partition_messages = _messages_for_partition(repeated, partition)
+        expected_ids = _expected_ids(batch, partitions, partition)
+        assert [m.offset for m in partition_messages] == list(range(len(expected_ids)))
+        assert [m.event().event_id for m in partition_messages] == expected_ids
 
 
-# T-012,functional,A-03,S-21,D-16,G-26,A-03;S-21;D-16;G-26,P1,Чтение пустого топика завершается без зависания,planned
+@qase.id(48)
 @pytest.mark.p1
-def test_t012_read_empty_topic_from_beginning(topic, consume):
-    messages, elapsed = consume.read_empty(
-        topic.name,
-        topic.partition_ids,
-        timeout=2.0,
-    )
+def test_t012_read_from_beginning_empty_topic_times_out(topic, open_consumer):
+    reader = open_consumer()
+    started = time.monotonic()
+    messages = reader.from_beginning(topic.name, timeout=1.5)
+    elapsed = time.monotonic() - started
     assert messages == []
     assert elapsed < 5.0
 
 
-# T-013,functional,A-04,S-04,D-02,G-05,A-04;S-04;D-02;G-05,P0,Чтение с конца не отдаёт старые события,planned
+@qase.id(49)
 @pytest.mark.p0
-def test_t013_read_from_end_returns_only_new(topic, events, publish, consume, offsets):
-    old = events.batch(5)
-    _assert_deliveries_ok(publish.batch(topic.name, old))
-    end_offsets = offsets.end_offsets(topic.name, topic.partition_ids)
+def test_t013_read_from_end_returns_only_new_events(topic, events, publish, open_consumer):
+    old = events.batch(4)
+    deliveries = publish.batch(topic.name, old, partitions=[0, 1, 0, 1])
+    assert all(delivery.ok for delivery in deliveries), deliveries
 
-    consume.assign_end(topic.name, end_offsets)
-    new = events.batch(3)
-    _assert_deliveries_ok(publish.batch(topic.name, new))
+    first = open_consumer()
+    group_id = first.group_id
+    old_messages = first.from_beginning(topic.name, expected=len(old))
+    first.commit(old_messages)
+    first.close()
 
-    messages = consume.read_until(len(new))
-    assert len(messages) == len(new)
-    assert {message.event.event_id for message in messages} == {
+    new = events.batch(4)
+    deliveries = publish.batch(topic.name, new, partitions=[0, 1, 0, 1])
+    assert all(delivery.ok for delivery in deliveries), deliveries
+
+    second = open_consumer(group_id=group_id, auto_offset_reset="latest")
+    messages = second.from_end(topic.name, expected=len(new))
+    assert {message.event().event_id for message in messages} == {
         event.event_id for event in new
     }
-    for message in messages:
-        assert message.offset >= end_offsets[message.partition]
-
-
-# T-014,functional,A-04,S-21,D-16,G-26,A-04;S-21;D-16;G-26,P1,Чтение с конца пустого топика завершается без зависания,planned
-@pytest.mark.p1
-def test_t014_read_empty_topic_from_end(topic, consume, offsets):
-    end_offsets = offsets.end_offsets(topic.name, topic.partition_ids)
-    messages, elapsed = consume.read_empty_at(
-        topic.name,
-        end_offsets,
-        timeout=2.0,
+    assert {message.event().event_id for message in messages}.isdisjoint(
+        {event.event_id for event in old}
     )
+
+
+@qase.id(50)
+@pytest.mark.p1
+def test_t014_read_from_end_empty_topic_times_out(topic, open_consumer):
+    reader = open_consumer(auto_offset_reset="latest")
+    started = time.monotonic()
+    messages = reader.from_end(topic.name, timeout=1.5)
+    elapsed = time.monotonic() - started
     assert messages == []
     assert elapsed < 5.0
 
 
-# T-015,functional,A-05,S-02,D-08,"G-02,G-06","A-05;S-02;D-08;G-02,G-06",P0,Чтение с конкретного офсета начинается ровно с него,planned
+@qase.id(51)
 @pytest.mark.p0
-def test_t015_read_from_specific_offset(topic, events, publish, consume):
+def test_t015_read_from_specific_offset_starts_exactly_there(
+    topic, events, publish, consume
+):
     batch = events.batch(10)
-    _assert_deliveries_ok(publish.batch(topic.name, batch, partition=0))
+    deliveries = publish.batch(
+        topic.name, batch, partitions=[0] * len(batch)
+    )
+    deliveries.append(publish.event(topic.name, events.full(), partition=1))
+    assert all(delivery.ok for delivery in deliveries), deliveries
 
-    messages = consume.read_from_offset(topic.name, 0, 3, limit=10)
-    assert len(messages) == 7
-    assert messages[0].offset == 3
-    assert [message.offset for message in messages] == [3, 4, 5, 6, 7, 8, 9]
-    assert [message.event.event_id for message in messages] == [
+    messages = consume.from_offset(topic.name, 0, 3, expected=7)
+    assert [message.offset for message in messages] == list(range(3, 10))
+    assert [message.event().event_id for message in messages] == [
         event.event_id for event in batch[3:]
     ]
+    assert [message.event() for message in messages] == batch[3:]
 
 
-# T-016,functional,A-06,S-02,D-08,"G-02,G-07","A-06;S-02;D-08;G-02,G-07",P0,Лимит N соблюдается при чтении,planned
+@qase.id(52)
 @pytest.mark.p0
-def test_t016_read_with_limit(topic, events, publish, consume):
+def test_t016_read_limit_n_is_respected(topic, events, publish, consume):
     batch = events.batch(10)
-    _assert_deliveries_ok(publish.batch(topic.name, batch, partition=0))
+    partitions = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+    deliveries = publish.batch(topic.name, batch, partitions=partitions)
+    assert all(delivery.ok for delivery in deliveries), deliveries
 
-    consume.assign_beginning(topic.name, [0])
-    messages = consume.read_limit(3)
+    messages = consume.limited(topic.name, 3)
     assert len(messages) == 3
-    assert [message.offset for message in messages] == [0, 1, 2]
-    assert [message.event.event_id for message in messages] == [
-        event.event_id for event in batch[:3]
-    ]
+    assert len(messages) <= 3
+    by_id = {event.event_id: event for event in batch}
+    for message in messages:
+        event = message.event()
+        assert event == by_id[event.event_id]
 
 
-# T-017,functional,A-07,S-20,D-21,"G-03,G-08","A-07;S-20;D-21;G-03,G-08",P0,Чтение всех партиций видит ключевые и бесключевые события,planned
+@qase.id(53)
 @pytest.mark.p0
-def test_t017_read_all_partitions_with_keys(topic, events, publish, consume):
-    keyed = events.batch(5)
+def test_t017_read_all_partitions_sees_keyed_and_keyless_events(
+    topic, events, publish, consume
+):
+    keyed = events.batch(4)
     keyless = events.batch(20)
-    keyed_deliveries = publish.batch(topic.name, keyed, key="same-key")
-    keyless_deliveries = publish.batch(topic.name, keyless)
-    _assert_deliveries_ok(keyed_deliveries + keyless_deliveries)
-    assert len({delivery.partition for delivery in keyed_deliveries}) == 1
-    assert {delivery.partition for delivery in keyless_deliveries} == {0, 1}
+    batch = keyed + keyless
+    keys = [b"same-key"] * len(keyed) + [None] * len(keyless)
+    deliveries = publish.batch(topic.name, batch, keys=keys)
+    assert all(delivery.ok for delivery in deliveries), deliveries
 
-    consume.assign_beginning(topic.name, topic.partition_ids)
-    messages = consume.read_until(len(keyed) + len(keyless))
-    assert len(messages) == len(keyed) + len(keyless)
-    assert {message.partition for message in messages} == {0, 1}
-
-
-# T-018,functional,A-07,S-02,D-03,"G-08,G-27","A-07;S-02;D-03;G-08,G-27",P1,Чтение всех партиций сохраняет типы событий и порядок,planned
-@pytest.mark.p1
-def test_t018_read_all_partitions_with_types_and_order(topic, events, publish, consume):
-    batch = [events.typed(event_type) for event_type in EVENT_TYPES]
-    for index, event in enumerate(batch):
-        delivery = publish.event(topic.name, event, partition=index % 2)
-        assert delivery.ok, f"{delivery.error_name}: {delivery.error_text}"
-
-    consume.assign_beginning(topic.name, topic.partition_ids)
-    messages = consume.read_until(len(batch))
+    messages = consume.all_partitions(topic.name, expected=len(batch), timeout=10.0)
     assert len(messages) == len(batch)
-    assert {message.event.event_type for message in messages} == set(EVENT_TYPES)
-    for partition in {message.partition for message in messages}:
-        partition_messages = [
-            message for message in messages if message.partition == partition
-        ]
-        offsets = [message.offset for message in partition_messages]
+    assert {message.event().event_id for message in messages} == {
+        event.event_id for event in batch
+    }
+    keyed_messages = [message for message in messages if message.key is not None]
+    keyless_messages = [message for message in messages if message.key is None]
+    assert all(message.key == b"same-key" for message in keyed_messages)
+    assert len({message.partition for message in keyed_messages}) == 1
+    assert {message.partition for message in keyless_messages} == {0, 1}
+    for partition in (0, 1):
+        offsets = [m.offset for m in _messages_for_partition(messages, partition)]
         assert offsets == sorted(offsets)
-        assert len(partition_messages) == 3
+
+
+@qase.id(54)
+@pytest.mark.p1
+def test_t018_read_all_partitions_preserves_types_and_order(
+    topic, events, publish, consume
+):
+    batch = [events.typed(event_type) for event_type in EVENT_TYPES]
+    partitions = [0, 1, 0, 1, 0, 1]
+    deliveries = publish.batch(topic.name, batch, partitions=partitions)
+    assert all(delivery.ok for delivery in deliveries), deliveries
+
+    messages = consume.all_partitions(topic.name, expected=len(batch))
+    assert len(messages) == len(batch)
+    assert {message.event().event_type for message in messages} == set(EVENT_TYPES)
+    by_id = {event.event_id: event for event in batch}
+    for partition in (0, 1):
+        partition_messages = _messages_for_partition(messages, partition)
+        expected_ids = _expected_ids(batch, partitions, partition)
+        assert [m.offset for m in partition_messages] == list(range(len(expected_ids)))
+        assert [m.event().event_id for m in partition_messages] == expected_ids
+        assert all(m.event() == by_id[m.event().event_id] for m in partition_messages)

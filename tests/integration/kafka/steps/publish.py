@@ -1,55 +1,46 @@
 from __future__ import annotations
 
-from ..clients.producer import Delivery, KafkaProducerClient, MessageSpec
+from ..clients.producer import DeliveryResult, KafkaProducer
 from ..data.envelope import EventEnvelope
 
 
 class PublishSteps:
-    def __init__(self, producer: KafkaProducerClient) -> None:
-        self.producer = producer
+    def __init__(self, producer: KafkaProducer) -> None:
+        self._producer = producer
 
     def event(
         self,
         topic: str,
-        event: EventEnvelope,
+        event: EventEnvelope | bytes | str,
         *,
         key: bytes | str | None = None,
         headers: list[tuple[str, bytes | str | None]] | None = None,
         partition: int | None = None,
-        timeout: float = 10.0,
-    ) -> Delivery:
-        return self.producer.send(
-            MessageSpec(
-                topic=topic,
-                value=event.to_bytes(),
-                key=key,
-                headers=headers,
-                partition=partition,
-            ),
-            timeout=timeout,
+    ) -> DeliveryResult:
+        return self._producer.publish(
+            topic,
+            event,
+            key=key,
+            headers=headers,
+            partition=partition,
         )
 
     def batch(
         self,
         topic: str,
-        events: list[EventEnvelope],
+        events: list[EventEnvelope | bytes | str],
         *,
-        key: bytes | str | None = None,
+        keys: list[bytes | str | None] | None = None,
         headers: list[tuple[str, bytes | str | None]] | None = None,
-        partition: int | None = None,
-        timeout: float = 10.0,
-    ) -> list[Delivery]:
-        messages = [
-            MessageSpec(
-                topic=topic,
-                value=event.to_bytes(),
-                key=key,
-                headers=headers,
-                partition=partition,
-            )
-            for event in events
-        ]
-        return self.producer.send_many(messages, timeout=timeout)
+        partitions: list[int | None] | None = None,
+    ) -> list[DeliveryResult]:
+        return self._producer.publish_many(
+            topic,
+            events,
+            keys=keys,
+            headers=headers,
+            partitions=partitions,
+        )
 
     def duplicate(
         self,
@@ -57,9 +48,12 @@ class PublishSteps:
         event: EventEnvelope,
         *,
         key: bytes | str | None = None,
-        timeout: float = 10.0,
-    ) -> list[Delivery]:
-        return self.batch(topic, [event, event], key=key, timeout=timeout)
+        headers: list[tuple[str, bytes | str | None]] | None = None,
+    ) -> list[DeliveryResult]:
+        return [
+            self.event(topic, event, key=key, headers=headers),
+            self.event(topic, event, key=key, headers=headers),
+        ]
 
     def close(self) -> None:
-        self.producer.close()
+        self._producer.close()

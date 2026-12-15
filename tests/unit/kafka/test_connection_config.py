@@ -1,13 +1,29 @@
 from __future__ import annotations
 
-from tests.integration.kafka.clients.config import KafkaConnection
-from tests.integration.kafka.data.credentials import Credentials
+from tests.integration.kafka.clients.config import (
+    BrokerSettings,
+    base_config,
+    consumer_config,
+    producer_config,
+)
+from tests.integration.kafka.data.credentials import Credential, Credentials
 from tests.integration.kafka.data.topics import TopicSpec
 
 
+def make_settings() -> BrokerSettings:
+    return BrokerSettings(
+        bootstrap_servers="localhost:19092",
+        credentials=Credentials(
+            admin=Credential("admin", "admin-secret"),
+            producer=Credential("producer", "secret"),
+            consumer=Credential("consumer", "secret"),
+        ),
+    )
+
+
 def test_producer_config_contains_sasl_and_required_settings():
-    connection = KafkaConnection("localhost:19092")
-    config = connection.producer_config(Credentials("producer", "secret"))
+    settings = make_settings()
+    config = producer_config(settings.credentials.producer, settings)
 
     assert config["bootstrap.servers"] == "localhost:19092"
     assert config["security.protocol"] == "SASL_PLAINTEXT"
@@ -18,11 +34,14 @@ def test_producer_config_contains_sasl_and_required_settings():
     assert config["enable.idempotence"] is True
     assert config["linger.ms"] == 10
     assert config["compression.type"] == "zstd"
+    assert config["partitioner"] == "murmur2_random"
 
 
 def test_consumer_config_uses_manual_commit_and_group():
-    connection = KafkaConnection("localhost:19092")
-    config = connection.consumer_config(Credentials("consumer", "secret"), "test-group")
+    settings = make_settings()
+    config = consumer_config(
+        settings.credentials.consumer, settings, group_id="test-group"
+    )
 
     assert config["group.id"] == "test-group"
     assert config["auto.offset.reset"] == "earliest"
@@ -30,8 +49,10 @@ def test_consumer_config_uses_manual_commit_and_group():
 
 
 def test_no_credentials_switch_to_plaintext():
-    connection = KafkaConnection("localhost:19092")
-    config = connection.admin_config(None)
+    settings = make_settings()
+    config = base_config(
+        Credential("producer", "secret"), settings, with_sasl=False
+    )
 
     assert config["security.protocol"] == "PLAINTEXT"
     assert "sasl.username" not in config
@@ -42,7 +63,3 @@ def test_topic_defaults_match_telemetry_profile():
 
     assert spec.partitions == 2
     assert spec.replication_factor == 1
-    assert spec.config["cleanup.policy"] == "delete"
-    assert spec.config["compression.type"] == "zstd"
-    assert spec.config["retention.ms"] == "172800000"
-    assert spec.config["min.insync.replicas"] == "1"
