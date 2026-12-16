@@ -46,8 +46,8 @@ cp .env.example .env
 python setup_db.py
 
 # 6. (Опционально) Поднять локальный Redpanda для телеметрии.
-#    На этапе 1 брокер установлен и создаёт топики, но приложение телеметрию ещё не пишет
-#    (broker.enabled: false). Подробности — infra/brocker/README.md.
+#    Приложение отправляет телеметрию и live-лог в Kafka при broker.enabled: true
+#    в config.yaml (по умолчанию false). Подробности — infra/brocker/README.md.
 docker compose up -d --build
 # Redpanda Console (по требованию): docker compose --profile console up -d
 
@@ -70,6 +70,18 @@ Console — `http://localhost:8080` (только при запуске с profi
 `docker compose --profile console --profile tools down` или `docker compose stop console kafka-cli`.
 Полный сброс демо-данных: `docker compose down -v`.
 
+### Live-лог и телеметрия
+
+При `broker.enabled: true` в `config.yaml` приложение публикует события в `telemetry.*` через
+SASL/SCRAM с общими кредами `REDPANDA_ADMIN_USER` / `REDPANDA_ADMIN_PASSWORD` из `.env`.
+Веб-приложение поднимает фонового Kafka-консьюмера (группа `metacritic-live-log`) и отдаёт live-лог
+на вкладке `activity` страницы настроек через отдельный SSE `/api/activity/stream`.
+
+Если брокер выключен (`broker.enabled: false`) или недоступен, пайплайн продолжает работать,
+а вместо содержимого activity-лога показывается плашка «Брокер выключен — телеметрия недоступна» /
+«Брокер недоступен — телеметрия недоступна». `activity.log` и `activity_to_file` deprecated и не
+используются; `access.log` и `error.log` остаются техническими логами.
+
 ### Архитектура
 
 | Компонент | Технологии |
@@ -84,7 +96,7 @@ Console — `http://localhost:8080` (только при запуске с profi
 | YouTube | yt-dlp (поиск, проверка роликов, авто-субтитры) |
 | Расписание | собственный крон-парсер (5 полей), фоновый поток в приложении |
 | Реал-тайм уведомления | Server-Sent Events (SSE): блокировка кнопок, бейджи колокольчиков, финальный refetch логов |
-| Брокер телеметрии (этап 1) | Redpanda в Docker Compose: 6 топиков, 2 партиции, RF=1; `broker.enabled: false` — приложение пока работает без неё |
+| Брокер телеметрии | Redpanda в Docker Compose: 6 топиков, 2 партиции, RF=1; при `broker.enabled: true` приложение публикует `telemetry.*` и показывает live-лог через SSE; при выключенном/недоступном брокере в интерфейсе плашка отключения |
 
 ### Структура проекта
 
@@ -118,22 +130,26 @@ Gtest/
 │   │   ├── metacritic.py    —   HTTP-клиент Metacritic (паузы, ретраи)
 │   │   ├── llm_client.py    —   клиенты LLM (Zen Go) и эмбеддингов (Jina)
 │   │   ├── playwright_client.py — браузерный клиент (отзывы, dropdown)
-│   │   └── ytdlp.py         —   обёртка над yt-dlp
+│   │   ├── ytdlp.py         —   обёртка над yt-dlp
+│   │   └── kafka.py         —   KafkaConfig/KafkaClient/KafkaStatus (SASL, health, retry)
 │   ├── processors/
-│   │   └── site_researcher.py — слой приложения: оркестрация шагов (research_new_game, research_upd_game, research_letsplay)
+│   │   └── site_researcher.py — слой приложения: оркестрация шагов и run/stage-события
 │   ├── services/
-│   │   ├── researcher_service.py — примитивы сервисов (обход листинга, скоры, комменты, анализ, летсплеи)
-│   │   └── parser_service.py     — парсеры Metacritic (листинг, карточка, скоры, отзывы, Nuxt)
+│   │   ├── researcher_service.py — примитивы сервисов + доменные события
+│   │   ├── parser_service.py     — парсеры Metacritic (листинг, карточка, скоры, отзывы, Nuxt)
+│   │   ├── events_service.py     — EventEnvelope, каталог событий, роутинг по топикам
+│   │   ├── publisher_service.py  — публикация событий в Kafka
+│   │   └── consumer_service.py   — фоновый Kafka-консьюмер live-лога, dedup, буфер
 │   ├── utils/
-│   │   ├── logger.py        — логгер (access/error/activity)
+│   │   ├── logger.py        — access/error-логи и emit телеметрии; activity.log deprecated
 │   │   └── scheduler.py      — cron-парсер и фоновый планировщик
 │   ├── db.py                 — методы доступа к БД
 │   └── models.py             — SQLAlchemy-модели
 ├── web/
-│   ├── app.py                — FastAPI: роуты, SSE, управление процессами
-│   ├── templates/            — Jinja2: base, games_list, game_card, settings
+│   ├── app.py                — FastAPI: роуты, SSE статуса и /api/activity/stream, Kafka-консьюмер
+│   ├── templates/            — Jinja2: base, games_list, game_card, settings (статус телеметрии)
 │   └── static/               — CSS/JS/иконки (тёмная тема, форматирование LLM-текстов)
-└── logs/                     — access.log, error.log, activity.log (создаются при запуске)
+└── logs/                     — access.log, error.log (создаются при запуске); activity.log deprecated
 ```
 
 ### Структура автотестов
@@ -143,7 +159,7 @@ Gtest/
 ```text
 tests/
 ├── unit/
-│   ├── agent/                  — pytest приложения: парсеры, БД, сервисы, критерии, scheduler
+│   ├── agent/                  — pytest приложения: парсеры, БД, сервисы, критерии, scheduler, Kafka/telemetry, web-шаблоны
 │   │   └── fixtures/           — реальные HTML-файлы для тестов
 │   └── kafka/                  — быстрые тесты без брокера: фабрики, дедуп, конфиг
 ├── integration/

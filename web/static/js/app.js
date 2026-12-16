@@ -528,27 +528,124 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 });
 
-// ===== Логи на странице настроек: глобальные функции (для финальной подтяжки после процесса) =====
+// ===== Логи на странице настроек: activity через Kafka/SSE, access/error через /api/logs =====
 let logsActiveTab = 'activity';
 let logsLoading = false;
 let logsViewEl = null;
+let telemetryStatusEl = null;
+let activitySource = null;
+let activityLines = [];
+
+function setTelemetryBanner(message, visible) {
+    if (!telemetryStatusEl) return;
+    if (!visible) {
+        telemetryStatusEl.hidden = true;
+        telemetryStatusEl.textContent = '';
+        return;
+    }
+    telemetryStatusEl.hidden = false;
+    telemetryStatusEl.textContent = message || 'Телеметрия недоступна';
+}
+
+function renderActivityLines(lines) {
+    activityLines = (lines || []).slice(-500);
+    if (!logsViewEl) return;
+    logsViewEl.textContent = activityLines.join('\n') || '(пусто)';
+    const runBtn = document.getElementById('run-btn');
+    if (runBtn && runBtn.disabled) logsViewEl.scrollTop = logsViewEl.scrollHeight;
+}
+
+function appendActivityLine(line) {
+    if (!line) return;
+    activityLines.push(line);
+    if (activityLines.length > 500) activityLines = activityLines.slice(-500);
+    if (logsViewEl && logsActiveTab === 'activity') {
+        logsViewEl.textContent = activityLines.join('\n');
+        const runBtn = document.getElementById('run-btn');
+        if (runBtn && runBtn.disabled) logsViewEl.scrollTop = logsViewEl.scrollHeight;
+    }
+}
+
+function closeActivityStream() {
+    if (activitySource) {
+        activitySource.close();
+        activitySource = null;
+    }
+}
+
+function openActivityStream() {
+    if (activitySource) return;
+    activitySource = new EventSource('/api/activity/stream');
+    activitySource.onmessage = function (e) {
+        try {
+            const data = JSON.parse(e.data);
+            if (data.line) appendActivityLine(data.line);
+        } catch (err) {}
+    };
+    // EventSource переподключается сам при обрыве
+}
+
+function applyActivityStatus(status, lines, forceLines) {
+    const live = !!(status && status.enabled && status.available);
+    if (live) {
+        setTelemetryBanner('', false);
+        if (logsViewEl) logsViewEl.style.display = '';
+        if (forceLines && typeof lines !== 'undefined' && lines !== null) {
+            renderActivityLines(lines);
+        }
+        if (logsActiveTab === 'activity') openActivityStream();
+    } else {
+        closeActivityStream();
+        setTelemetryBanner(
+            (status && status.message) || 'Телеметрия недоступна',
+            true
+        );
+        if (logsViewEl) {
+            logsViewEl.style.display = 'none';
+            logsViewEl.textContent = '';
+        }
+    }
+}
+
+function refreshActivity(forceLines) {
+    fetch('/api/activity?limit=200')
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+            const status = data.status || {};
+            const live = !!(status.enabled && status.available);
+            if (live && (forceLines === true || activityLines.length === 0)) {
+                applyActivityStatus(status, data.activity || [], true);
+            } else {
+                applyActivityStatus(status, null, false);
+            }
+        })
+        .catch(function () {
+            applyActivityStatus(
+                {enabled: true, available: false, message: 'Бэкенд недоступен'},
+                null,
+                false
+            );
+        });
+}
 
 function loadLogs(tab, manual) {
+    if (tab === 'activity') {
+        refreshActivity(true);
+        return;
+    }
     const runBtn = document.getElementById('run-btn');
     const busy = runBtn && runBtn.disabled;
     if (!busy && !manual) return;
     if (logsLoading) return;
     logsLoading = true;
-    if (logsViewEl) logsViewEl.classList.add('loading');
-    const url = tab === 'activity'
-        ? '/api/activity?limit=200'
-        : '/api/logs?limit=50';
-    fetch(url)
+    if (logsViewEl) {
+        logsViewEl.style.display = '';
+        logsViewEl.classList.add('loading');
+    }
+    fetch('/api/logs?limit=50')
         .then(function (r) { return r.json(); })
         .then(function (data) {
-            const lines = tab === 'activity'
-                ? (data.activity || [])
-                : (data[tab] || []);
+            const lines = data[tab] || [];
             if (logsViewEl) {
                 logsViewEl.textContent = lines.join('\n') || '(пусто)';
                 if (busy) logsViewEl.scrollTop = logsViewEl.scrollHeight;
@@ -669,6 +766,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const logsView = document.getElementById('logs-view');
     if (logsView) {
         logsViewEl = logsView;
+        telemetryStatusEl = document.getElementById('telemetry-status');
         const activeTabEl = document.querySelector('.log-tab.active');
         logsActiveTab = activeTabEl ? activeTabEl.dataset.tab : 'activity';
 
@@ -683,7 +781,11 @@ document.addEventListener('DOMContentLoaded', function () {
         });
         loadLogs(logsActiveTab, true);
         setInterval(function () {
-            loadLogs(logsActiveTab);
+            if (logsActiveTab === 'activity') {
+                refreshActivity(false);
+            } else {
+                loadLogs(logsActiveTab);
+            }
         }, 3000);
     }
 });

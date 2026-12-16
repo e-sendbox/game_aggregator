@@ -57,3 +57,5 @@ def test_settings_template_has_no_llm_section():
     assert 'id="days-back"' in text
     assert 'id="analyze-limit"' in text
     assert 'id="letsplay-months"' in text
+    assert 'id="telemetry-status"' in text
+    assert "activity.log" not in text

@@ -15,9 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func
 
+from src.clients.kafka import KafkaClient, load_kafka_config
 from src.db import Database
 from src.models import Analysis, Comment, Game, GameParam, Letsplay, Platform, PlatformRelation, Research, ResearchesLetsplay
 from src.processors.site_researcher import SiteResearcher
+from src.services.consumer_service import ConsumerService
+from src.services.events_service import EventsService
 from src.utils.scheduler import Scheduler
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -54,15 +57,108 @@ class EventBroadcaster:
 
 
 broadcaster = EventBroadcaster()
+activity_broadcaster = EventBroadcaster()
 
 _scheduler: Scheduler | None = None
+_consumer_service: ConsumerService | None = None
+
+
+def _write_runtime_error(message: str) -> None:
+    site = _site
+    if site is not None:
+        try:
+            site.rl.write_error_file(message)
+            return
+        except Exception:
+            pass
+    try:
+        config = _load_config()
+        log_dir = config.get("logging", {}).get("dir", "logs")
+        error_path = Path(log_dir) / config.get("logging", {}).get("error_file", "error.log")
+        error_path.parent.mkdir(parents=True, exist_ok=True)
+        with error_path.open("a", encoding="utf-8") as fh:
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            fh.write(f"{ts} ERROR {message}\n")
+    except Exception:
+        pass
+
+
+def _on_activity_event(event: dict) -> None:
+    consumer = _consumer_service
+    line = consumer.format_line(event) if consumer is not None else ""
+    activity_broadcaster.publish({"line": line, "event": event})
+
+
+def _start_kafka_consumer(config: dict) -> None:
+    global _consumer_service
+    try:
+        kafka_config = load_kafka_config(config)
+    except Exception as exc:
+        _write_runtime_error(f"kafka config error: {exc}")
+        _consumer_service = None
+        return
+    if not kafka_config.enabled:
+        return
+    kafka_client = KafkaClient(kafka_config)
+    events_service = EventsService(kafka_config.topics)
+    kafka_client.check(timeout=kafka_config.startup_timeout)
+    consumer = ConsumerService(
+        kafka_config,
+        kafka_client,
+        events_service,
+        on_event=_on_activity_event,
+        error_callback=_write_runtime_error,
+    )
+    consumer.start()
+    _consumer_service = consumer
+
+
+def _stop_kafka_consumer() -> None:
+    global _consumer_service
+    if _consumer_service is not None:
+        _consumer_service.stop()
+        _consumer_service = None
+
+
+def _activity_status(config: dict | None = None) -> dict:
+    config = config if config is not None else _load_config()
+    try:
+        kafka_config = load_kafka_config(config)
+    except Exception as exc:
+        return {
+            "enabled": True,
+            "available": False,
+            "message": "Брокер недоступен — телеметрия недоступна",
+            "last_error": str(exc),
+        }
+    if not kafka_config.enabled:
+        return {
+            "enabled": False,
+            "available": False,
+            "message": "Брокер выключен — телеметрия недоступна",
+        }
+    consumer = _consumer_service
+    snapshot = consumer.status_snapshot() if consumer is not None else {}
+    available = bool(snapshot.get("available", False))
+    return {
+        "enabled": True,
+        "available": available,
+        "message": (
+            "Live-лог через Kafka"
+            if available
+            else "Брокер недоступен — телеметрия недоступна"
+        ),
+        "last_error": snapshot.get("last_error"),
+    }
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _scheduler
     broadcaster.bind_loop(asyncio.get_running_loop())
+    activity_broadcaster.bind_loop(asyncio.get_running_loop())
     config = _load_config()
+    _start_kafka_consumer(config)
     schedule = config.get("schedule", {})
     if schedule.get("enabled", False):
         _scheduler = Scheduler(schedule.get("cron", "0 * * * *"), on_tick=_scheduled_run)
@@ -70,6 +166,9 @@ async def lifespan(app: FastAPI):
     yield
     if _scheduler is not None:
         _scheduler.stop()
+    _stop_kafka_consumer()
+    if _site is not None:
+        _site.rl.close()
 
 
 app = FastAPI(title="Metacritic Research", lifespan=lifespan)
@@ -414,14 +513,31 @@ def api_logs(limit: int = 50):
 
 @app.get("/api/activity")
 def api_activity(limit: int = 200):
-    """Последние строки activity.log (мониторинг воркеров, polling раз в 3 сек)."""
+    """Буфер live-лога из Kafka и статус телеметрии."""
     config = _load_config()
-    log_dir = config.get("logging", {}).get("dir", "logs")
-    activity_path = Path(log_dir) / config.get("logging", {}).get("activity_file", "activity.log")
-    if not activity_path.exists():
-        return JSONResponse({"activity": []})
-    lines = activity_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return JSONResponse({"activity": lines[-limit:]})
+    status = _activity_status(config)
+    consumer = _consumer_service
+    lines = consumer.snapshot_lines(limit) if consumer is not None else []
+    return JSONResponse({"activity": lines, "status": status})
+
+
+@app.get("/api/activity/stream")
+async def api_activity_stream():
+    """SSE: живые activity-события из Kafka."""
+    queue = activity_broadcaster.subscribe()
+
+    async def event_stream():
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                    yield f"data: {json.dumps(event)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+        finally:
+            activity_broadcaster.unsubscribe(queue)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @app.get("/api/bell")
@@ -525,11 +641,24 @@ def api_run(payload: dict | None = None):
     mode = payload.get("mode") or "check"
     if _run_lock.locked():
         return JSONResponse({"status": "busy", "message": "Обход уже выполняется"})
+    site = _get_site()
+    site.rl.emit_event(
+        "run.requested",
+        stage="web",
+        message=f"Запрошен запуск обхода ({mode})",
+        data={"mode": mode, "trigger": "web"},
+    )
     if mode == "reset":
-        site = _get_site()
         with site.db.session() as session:
             deleted = site.db.delete_today_researches(session, datetime.now(timezone.utc).date())
         site.rl.info(f"api/run reset: deleted_today_researches={deleted}")
+        site.rl.emit_event(
+            "run.reset",
+            stage="web",
+            message=f"Обнуление дня: удалено ресерчей {deleted}",
+            metrics={"deleted_researches": deleted},
+            data={"mode": "reset"},
+        )
     threading.Thread(target=_run_all_steps, daemon=True).start()
     return JSONResponse({"status": "started", "message": "Обход запущен"})
 
@@ -583,10 +712,25 @@ def _run_all_steps(trigger: str = "принудительно") -> None:
 
 def _scheduled_run() -> None:
     """Запуск ресерча по расписанию (шаг 15). Факт попытки — в access.log; процесс — как принудительный."""
+    site = _get_site()
     if _run_lock.locked():
-        _get_site().rl.info("schedule skip: busy, process=%s" % (_current_run or "unknown"))
+        site.rl.info("schedule skip: busy, process=%s" % (_current_run or "unknown"))
+        site.rl.emit_event(
+            "run.skipped",
+            stage="web",
+            status="skipped",
+            message=f"schedule skip: busy, process={_current_run or 'unknown'}",
+            data={"reason": "busy", "process": _current_run or "unknown"},
+        )
         return
-    _get_site().rl.info("schedule run: started")
+    site.rl.info("schedule run: started")
+    cron = _load_config().get("schedule", {}).get("cron", "")
+    site.rl.emit_event(
+        "run.scheduled",
+        stage="web",
+        message="schedule run: started",
+        data={"cron": cron},
+    )
     threading.Thread(target=_run_all_steps, args=("по расписанию",), daemon=True).start()
 
 
@@ -641,6 +785,13 @@ def api_letsplay_run(payload: dict):
         return JSONResponse({"status": "error", "message": "Не выбрано ни одной игры"})
     if _run_lock.locked():
         return JSONResponse({"status": "busy", "message": "Обход уже выполняется"})
+    site = _get_site()
+    site.rl.emit_event(
+        "run.requested",
+        stage="web",
+        message=f"Запрошен поиск летсплеев для {len(game_ids)} игр",
+        data={"mode": "letsplay", "trigger": "web", "game_count": len(game_ids)},
+    )
     threading.Thread(target=_run_letsplay, args=(game_ids,), daemon=True).start()
     return JSONResponse({"status": "started", "message": f"Запущено для {len(game_ids)} игр"})
 

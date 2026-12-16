@@ -29,6 +29,27 @@ class ResearcherService:
         self.last_page = 0
         self._write_lock = threading.Lock()
 
+    def _emit(self, event_type: str, **kwargs) -> None:
+        emitter = getattr(self.rl, "emit_event", None)
+        if not callable(emitter):
+            return
+        try:
+            emitter(event_type, **kwargs)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _duration_ms(started: float) -> float:
+        return round((time.monotonic() - started) * 1000, 2)
+
+    @staticmethod
+    def _error_payload(exc: BaseException) -> dict:
+        return {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "retryable": False,
+        }
+
     def collect_today(self, today: date, days_back: int = 1) -> list[ParsedGame]:
         list_url = self.config["research"]["list_url"]
         max_pages = self.config["research"]["max_pages"]
@@ -37,14 +58,32 @@ class ResearcherService:
         home_url = f"{base_url}/game/"
         all_games: list[ParsedGame] = []
         try:
-            self.rl.activity("\tНачался обход New Release Games")
+            self._emit(
+                "stage.progress",
+                stage="collect",
+                message="Начался обход New Release Games",
+                data={"source": "carousel"},
+            )
             home_html = self.mc.get_slow(home_url)
             carousel = self.parser.parse_new_releases(home_html, base_url)
             all_games.extend(carousel)
             self.rl.info(f"new releases carousel: found={len(carousel)}")
+            self._emit(
+                "stage.progress",
+                stage="collect",
+                message=f"New Release Games: найдено {len(carousel)}",
+                data={"source": "carousel"},
+                metrics={"found": len(carousel)},
+            )
         except Exception as exc:
             self.rl.error(f"collect new releases carousel failed: {exc}")
-        self.rl.activity(f"\tНачался обход ALL Games, выпущенных {self._window_label(days_back)}")
+        window_label = self._window_label(days_back)
+        self._emit(
+            "stage.progress",
+            stage="collect",
+            message=f"Начался обход ALL Games, выпущенных {window_label}",
+            data={"source": "listing", "days_back": days_back},
+        )
         page = 1
         while page <= max_pages:
             url = list_url if page == 1 else f"{list_url}?page={page}"
@@ -54,6 +93,13 @@ class ResearcherService:
             self.rl.info(f"page={page} url={url} found_in_window={len(window_games)}")
             all_games.extend(window_games)
             self.last_page = page
+            self._emit(
+                "stage.progress",
+                stage="collect",
+                message=f"Обход листинга: страница {page}, найдено {len(window_games)}",
+                data={"page": page, "url": url, "source": "listing"},
+                metrics={"found_in_window": len(window_games), "total": len(all_games)},
+            )
             if not window_games:
                 break
             page += 1
@@ -79,6 +125,7 @@ class ResearcherService:
         with self.db.session() as session:
             catalog = self.db.get_all_platforms(session)
         for game in games:
+            started = time.monotonic()
             try:
                 html = self.mc.get_slow(self.mc.game_url(game.slug))
                 extra = self.parser.parse_game_page(html)
@@ -93,10 +140,39 @@ class ResearcherService:
                     self.save_game_param(session, game.db_id, research_id, data)
                 self.save_platform_relations(game.db_id, catalog, data.get("platforms", []))
                 platforms_by_game[game.db_id] = data.get("platforms", [])
-                if activity_template:
-                    self.rl.activity("\t" + activity_template.format(title=game.title))
+                message = (
+                    activity_template.format(title=game.title)
+                    if activity_template
+                    else f"добавлена игра {game.title}"
+                )
+                self._emit(
+                    "game.added",
+                    stage="enrich",
+                    message=message,
+                    entity={"game_slug": game.slug, "game_title": game.title},
+                    metrics={"duration_ms": self._duration_ms(started)},
+                    data={
+                        "platforms": data.get("platforms", []),
+                        "metascore": data.get("all_critic_score"),
+                        "userscore": data.get("all_user_score"),
+                        "has_video": bool(data.get("video_url")),
+                    },
+                    research_id=research_id,
+                )
             except Exception as exc:
                 self.rl.error(f"enrich {game.slug}: {exc}")
+                self._emit(
+                    "game.failed",
+                    stage="enrich",
+                    level="error",
+                    status="failed",
+                    message=f"ошибка обогащения игры {game.title}: {exc}",
+                    entity={"game_slug": game.slug, "game_title": game.title},
+                    error=self._error_payload(exc),
+                    data={"slug": game.slug},
+                    metrics={"duration_ms": self._duration_ms(started)},
+                    research_id=research_id,
+                )
             time.sleep(pause)
         return platforms_by_game
 
@@ -125,6 +201,8 @@ class ResearcherService:
         pause = self.config["http"]["pause_between_requests"]
         updated = 0
         for game_id, slug in slugs.items():
+            started = time.monotonic()
+            title = titles.get(game_id, "?")
             try:
                 html = self.mc.get_slow(self.mc.game_url(slug))
                 data = self.parser.parse_game_scores(html)
@@ -134,10 +212,34 @@ class ResearcherService:
                 platforms_by_game[game_id] = data.get("platforms", [])
                 updated += 1
                 self.rl.info(f"fill_game_params: game_id={game_id} updated")
-                if activity_template:
-                    self.rl.activity("\t" + activity_template.format(title=titles.get(game_id, "?")))
+                message = (
+                    activity_template.format(title=title)
+                    if activity_template
+                    else f"обновлены данные игры {title}"
+                )
+                self._emit(
+                    "game.updated",
+                    stage="enrich",
+                    message=message,
+                    entity={"game_slug": slug, "game_title": title},
+                    metrics={"duration_ms": self._duration_ms(started)},
+                    data={"platforms": data.get("platforms", [])},
+                    research_id=research_id,
+                )
             except Exception as exc:
                 self.rl.error(f"fill_game_params game_id={game_id}: {exc}")
+                self._emit(
+                    "game.failed",
+                    stage="enrich",
+                    level="error",
+                    status="failed",
+                    message=f"ошибка обновления игры {title}: {exc}",
+                    entity={"game_slug": slug, "game_title": title},
+                    error=self._error_payload(exc),
+                    data={"game_id": game_id, "slug": slug},
+                    metrics={"duration_ms": self._duration_ms(started)},
+                    research_id=research_id,
+                )
             time.sleep(pause)
         self.rl.info(
             f"fill_game_params finished: research_id={research_id} games={len(slugs)} updated={updated}"
@@ -237,43 +339,146 @@ class ResearcherService:
             slug = slugs.get(game_id)
             if slug is None:
                 continue
+            title = titles.get(game_id, slug)
             for review_type in ("user", "critic"):
                 url = self.mc.review_url(slug, review_type)
+                label = "игроков" if review_type == "user" else "критиков"
+                started = time.monotonic()
+                type_total = 0
+                type_new = 0
+                type_errors = 0
+                entity = {"game_slug": slug, "game_title": title}
+                self._emit(
+                    "comments.collection_started",
+                    stage="comments",
+                    message=f"Начался сбор комментариев {label} для игры {title}",
+                    entity=entity,
+                    data={"review_type": review_type, "url": url},
+                    research_id=research_id,
+                )
                 try:
                     options = asyncio.run(self.pw.get_platform_options(url))
                 except Exception as exc:
+                    type_errors += 1
                     self.rl.error(f"collect_comments game={slug} type={review_type} options: {exc}")
                     self._save_comment_error(research_id, game_id, review_type, exc)
+                    self._emit(
+                        "comments.collection_failed",
+                        stage="comments",
+                        level="error",
+                        status="failed",
+                        message=(
+                            f"не удалось получить платформы для комментариев {label} "
+                            f"игры {title}: {exc}"
+                        ),
+                        entity=entity,
+                        data={"review_type": review_type, "url": url},
+                        error=self._error_payload(exc),
+                        research_id=research_id,
+                    )
                     continue
                 options = [o for o in options if o in platform_ids]
-                type_total = 0
                 for platform_name in options:
                     platform_id = platform_ids.get(platform_name)
                     if platform_id is None:
                         self.rl.error(f"!!! PLATFORM NOT FOUND: game={slug} type={review_type} platform={platform_name}")
+                        self._emit(
+                            "platform.not_found",
+                            stage="comments",
+                            level="warning",
+                            status="failed",
+                            message=(
+                                f"платформа {platform_name} отсутствует в справочнике "
+                                f"для игры {title} ({review_type})"
+                            ),
+                            entity=entity,
+                            data={
+                                "game_slug": slug,
+                                "review_type": review_type,
+                                "platform": platform_name,
+                            },
+                            research_id=research_id,
+                        )
                         continue
+                    self._emit(
+                        "comments.collection_started",
+                        stage="comments",
+                        message=(
+                            f"Сбор комментариев {label} для {title}, "
+                            f"платформа {platform_name}"
+                        ),
+                        entity=entity,
+                        data={
+                            "review_type": review_type,
+                            "platform": platform_name,
+                            "url": url,
+                        },
+                        research_id=research_id,
+                    )
                     try:
                         html = asyncio.run(self.pw.get_reviews(url, platform_name, limit))
                         reviews = self.parser.parse_review_cards(html)
                         new_count = self._save_new_comments(game_id, review_type, platform_id, reviews)
                         total_new += new_count
                         type_total += len(reviews)
+                        type_new += new_count
                         self.rl.info(
                             f"collect_comments: game={slug} platform={platform_name} type={review_type} "
                             f"total={len(reviews)} new={new_count}"
                         )
+                        self._emit(
+                            "comments.collected",
+                            stage="comments",
+                            message=(
+                                f"Собраны комментарии {label} для {title}, "
+                                f"платформа {platform_name}: всего {len(reviews)}, новых {new_count}"
+                            ),
+                            entity=entity,
+                            data={
+                                "review_type": review_type,
+                                "platform": platform_name,
+                            },
+                            metrics={"total": len(reviews), "new": new_count},
+                            research_id=research_id,
+                        )
                     except Exception as exc:
+                        type_errors += 1
                         self.rl.error(f"collect_comments game={slug} platform={platform_name} type={review_type}: {exc}")
                         self._save_comment_error(research_id, game_id, review_type, exc, platform_id)
-                        label = "игроков" if review_type == "user" else "критиков"
-                        self.rl.activity(
-                            f"\tplaywright упал с ошибкой, комментарии {label} для игры "
-                            f"{titles.get(game_id, slug)} платформы {platform_name} не вычитались"
+                        self._emit(
+                            "comments.collection_failed",
+                            stage="comments",
+                            level="error",
+                            status="failed",
+                            message=(
+                                f"playwright упал с ошибкой, комментарии {label} для игры "
+                                f"{title} платформы {platform_name} не вычитались: {exc}"
+                            ),
+                            entity=entity,
+                            data={
+                                "review_type": review_type,
+                                "platform": platform_name,
+                            },
+                            error=self._error_payload(exc),
+                            research_id=research_id,
                         )
-                label = "игроков" if review_type == "user" else "критиков"
-                self.rl.activity(
-                    f"\tНайдено {type_total} комментариев {label} для {len(options)} платформ "
-                    f"на игру {titles.get(game_id, slug)}"
+                self._emit(
+                    "comments.collection_finished",
+                    stage="comments",
+                    message=(
+                        f"Найдено {type_total} комментариев {label} для {len(options)} платформ "
+                        f"на игру {title}"
+                    ),
+                    entity=entity,
+                    data={"review_type": review_type},
+                    metrics={
+                        "platforms": len(options),
+                        "total": type_total,
+                        "new": type_new,
+                        "errors": type_errors,
+                        "duration_ms": self._duration_ms(started),
+                    },
+                    research_id=research_id,
                 )
         return total_new
 
@@ -324,9 +529,11 @@ class ResearcherService:
         limit = self.config["analyze"]["limit"]
         workers = self.config["analyze"]["workers"]
         prompt_name = self.config["analyze"]["prompt"]
+        run_started = time.monotonic()
         with self.db.session() as session:
             comments = self.db.get_comments_for_analysis(session, game_ids, limit)
             titles = self.db.get_game_titles(session, game_ids)
+            slugs = self.db.get_game_slugs(session, game_ids)
             descriptions = self.db.get_game_descriptions(session, game_ids)
             platform_ids_by_game: dict[int, list[int]] = {}
             for game_id in game_ids:
@@ -346,16 +553,51 @@ class ResearcherService:
         batches = {key: value for key, value in batches.items() if key not in existing}
         errors = 0
         processed = 0
+        empty_batches = 0
 
         def process_batch(key: tuple[int, str, int], batch: list[Comment]) -> None:
-            nonlocal errors, processed
+            nonlocal errors, processed, empty_batches
             game_id, review_type, platform_id = key
+            batch_started = time.monotonic()
+            title = titles.get(game_id, "?")
+            slug = slugs.get(game_id, "")
+            platform_name = self._platform_name(platform_id)
+            entity = {"game_slug": slug, "game_title": title}
+            data = {"review_type": review_type, "platform": platform_name}
             if not batch:
                 # пустой батч сохраняем в analyses, но в activity не пишем
                 self.save_analysis(research_id, game_id, review_type, platform_id, "Комментариев не найдено")
                 processed += 1
+                empty_batches += 1
+                self._emit(
+                    "analysis.finished",
+                    stage="analyze",
+                    status="empty",
+                    message="",
+                    entity=entity,
+                    data=data,
+                    metrics={
+                        "comments_count": 0,
+                        "summary_len": 0,
+                        "duration_ms": self._duration_ms(batch_started),
+                    },
+                    research_id=research_id,
+                )
                 return
+            self._emit(
+                "analysis.started",
+                stage="analyze",
+                message=(
+                    f"Начался анализ комментариев для игры {title}, "
+                    f"платформа {platform_name}"
+                ),
+                entity=entity,
+                data=data,
+                metrics={"comments_count": len(batch)},
+                research_id=research_id,
+            )
             comments_text = "\n".join(f"{c.author}: {c.quote}" for c in batch)
+            llm_error: Exception | None = None
             try:
                 summary = self.llm.summarize(
                     prompt_name,
@@ -364,22 +606,49 @@ class ResearcherService:
                     comments_text,
                 )
             except Exception as exc:
+                llm_error = exc
                 summary = f"LLMError: {exc}"
                 errors += 1
                 self.rl.error(f"analyze game_id={game_id} type={review_type} platform_id={platform_id}: {exc}")
             self.save_analysis(research_id, game_id, review_type, platform_id, summary)
             processed += 1
             label = "игроков" if review_type == "user" else "критиков"
-            platform_name = self._platform_name(platform_id)
-            self.rl.activity(
-                f"\tсуммаризированны комментарии {label} для игры {titles.get(game_id, '?')}, "
-                f"платформы {platform_name}"
+            self._emit(
+                "analysis.finished",
+                stage="analyze",
+                level="error" if llm_error is not None else "info",
+                status="failed" if llm_error is not None else "success",
+                message=(
+                    f"суммаризированны комментарии {label} для игры {title}, "
+                    f"платформы {platform_name}"
+                ),
+                entity=entity,
+                data=data,
+                metrics={
+                    "comments_count": len(batch),
+                    "summary_len": len(summary),
+                    "duration_ms": self._duration_ms(batch_started),
+                },
+                error=self._error_payload(llm_error) if llm_error is not None else None,
+                research_id=research_id,
             )
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(process_batch, key, batch) for key, batch in batches.items()]
             for future in futures:
                 future.result()
+        self._emit(
+            "analysis.run_finished",
+            stage="analyze",
+            message="Анализ комментариев завершён",
+            metrics={
+                "batches": len(batches),
+                "empty": empty_batches,
+                "errors": errors,
+                "duration_ms": self._duration_ms(run_started),
+            },
+            research_id=research_id,
+        )
         return processed, errors
 
     def _platform_name(self, platform_id: int) -> str:
@@ -453,12 +722,31 @@ class ResearcherService:
         pause = self.config["letsplay"].get("pause_between_requests", 0)
         with self.db.session() as session:
             titles = self.db.get_game_titles(session, game_ids)
+            slugs = self.db.get_game_slugs(session, game_ids)
         found = 0
         errors = 0
         for index, game_id in enumerate(game_ids):
             if index > 0 and pause:
                 time.sleep(pause)
             title = titles.get(game_id, "")
+            slug = slugs.get(game_id, "")
+            started = time.monotonic()
+            entity = {"game_slug": slug, "game_title": title, "game_id": game_id}
+
+            def emit_search(status: str, message: str, *, data: dict | None = None, error: dict | None = None) -> None:
+                self._emit(
+                    "letsplay.search_finished",
+                    stage="letsplay",
+                    level="error" if status == "failed" else "info",
+                    status=status,
+                    message=message,
+                    entity=entity,
+                    data=data or {},
+                    error=error,
+                    metrics={"duration_ms": self._duration_ms(started)},
+                    research_id=research_id,
+                )
+
             try:
                 query = self.llm.summarize("letsplay_search.txt", title, "", "")
                 query = query.strip().strip('"').strip("'")
@@ -497,9 +785,19 @@ class ResearcherService:
                                         status=f"llm_lye_find: LLM выбрала несуществующий id: {picked_id}")
                     errors += 1
                     self.rl.info(f"letsplay game={title} status=llm_lye_find")
-                    self.rl.activity(
-                        f"\tрезультат поиска ролика для игры {title} неуспешен, "
+                    message = (
+                        f"результат поиска ролика для игры {title} неуспешен, "
                         f"LLM выбрала несуществующий id: {picked_id}"
+                    )
+                    emit_search(
+                        "failed",
+                        message,
+                        data={"reason": "llm_invalid_video_id", "picked_video_id": picked_id},
+                        error={
+                            "type": "llm_invalid_video_id",
+                            "message": message,
+                            "retryable": False,
+                        },
                     )
                     continue
                 actual = self.ytdlp.get_video(picked["video_id"])
@@ -517,17 +815,35 @@ class ResearcherService:
                                         status="llm_lye_find: " + "; ".join(mismatches))
                     errors += 1
                     self.rl.info(f"letsplay game={title} status=llm_lye_find")
-                    self.rl.activity(
-                        f"\tрезультат поиска ролика для игры {title} неуспешен, "
+                    message = (
+                        f"результат поиска ролика для игры {title} неуспешен, "
                         f"{'; '.join(mismatches)}"
+                    )
+                    emit_search(
+                        "failed",
+                        message,
+                        data={"video_url": picked.get("url", "")},
+                        error={
+                            "type": "video_mismatch",
+                            "message": "; ".join(mismatches),
+                            "retryable": False,
+                        },
                     )
                     continue
                 transcript = self.ytdlp.get_transcript(picked["video_id"])
                 self._save_letsplay(game_id, research_id, picked, status="success", transcript=transcript)
                 found += 1
                 self.rl.info(f"letsplay game={title} status=success url={picked['url']}")
-                self.rl.activity(
-                    f"\tрезультат поиска ролика для игры {title} успешен, {picked['url']}"
+                emit_search(
+                    "success",
+                    f"результат поиска ролика для игры {title} успешен, {picked['url']}",
+                    data={
+                        "video_url": picked.get("url", ""),
+                        "video_title": picked.get("title", ""),
+                        "channel": picked.get("channel", ""),
+                        "views": picked.get("views"),
+                        "upload_date": picked.get("upload_date"),
+                    },
                 )
             except Exception as exc:
                 self._save_letsplay(game_id, research_id, {"video_id": "none", "title": title,
@@ -536,8 +852,12 @@ class ResearcherService:
                                                            "url": ""}, status=f"llm_not_find: {exc}")
                 errors += 1
                 self.rl.error(f"letsplay game={title}: {exc}")
-                self.rl.activity(
-                    f"\tрезультат поиска ролика для игры {title} неуспешен, {exc}"
+                message = f"результат поиска ролика для игры {title} неуспешен, {exc}"
+                emit_search(
+                    "failed",
+                    message,
+                    data={"reason": "llm_not_find"},
+                    error=self._error_payload(exc),
                 )
         return found, errors
 
@@ -570,36 +890,46 @@ class ResearcherService:
                 param.letsplay_id = letsplay.id
             session.commit()
 
-    def summarize_letsplays(self, game_ids: list[int]) -> tuple[int, int]:
+    def summarize_letsplays(
+        self, game_ids: list[int], research_id: int | None = None
+    ) -> tuple[int, int]:
         """Шаг 11.2: резюмирование субтитров через LLM."""
         min_len = self.config["letsplay"]["summary_min_len"]
         with self.db.session() as session:
             letsplays = self.db.get_letsplays_without_summary(session, game_ids)
             titles = self.db.get_game_titles(session, game_ids)
+            slugs = self.db.get_game_slugs(session, game_ids)
         processed = 0
         errors = 0
         for letsplay in letsplays:
+            started = time.monotonic()
+            title = titles.get(letsplay.game_id, "?")
+            slug = slugs.get(letsplay.game_id, "")
+            entity = {"game_slug": slug, "game_title": title, "game_id": letsplay.game_id}
+            event_research_id = (
+                research_id if research_id is not None else letsplay.research_id
+            )
+            event_error = None
+            event_status = "success"
             try:
                 if not letsplay.transcript:
                     raise RuntimeError("нет субтитров")
-                title = titles.get(letsplay.game_id, "")
                 summary = self.llm.summarize("letsplay_summary.txt", title,
                                                 "", letsplay.transcript,
                                                 extra={"transcript": letsplay.transcript})
                 if len(summary) < min_len:
                     raise RuntimeError(f"резюме короче {min_len} символов")
                 status = "success"
-                self.rl.activity(
-                    f"\tзаключение об игре {title} на основе летсплея готово"
-                )
+                message = f"заключение об игре {title} на основе летсплея готово"
             except Exception as exc:
                 summary = None
                 status = f"llm_rezume_error: {exc}"
                 errors += 1
+                event_status = "failed"
+                event_error = self._error_payload(exc)
                 self.rl.error(f"letsplay summary id={letsplay.id}: {exc}")
-                self.rl.activity(
-                    f"\tзаключение об игре {titles.get(letsplay.game_id, '?')} "
-                    f"на основе летсплея не готово, {exc}"
+                message = (
+                    f"заключение об игре {title} на основе летсплея не готово, {exc}"
                 )
             with self.db.session() as session:
                 row = session.get(Letsplay, letsplay.id)
@@ -607,5 +937,20 @@ class ResearcherService:
                     row.summary = summary
                     row.status = status
                     session.commit()
+            self._emit(
+                "letsplay.summary_finished",
+                stage="letsplay",
+                level="error" if event_status == "failed" else "info",
+                status=event_status,
+                message=message,
+                entity=entity,
+                data={"video_url": letsplay.video_url or ""},
+                metrics={
+                    "summary_len": len(summary) if summary else 0,
+                    "duration_ms": self._duration_ms(started),
+                },
+                error=event_error,
+                research_id=event_research_id,
+            )
             processed += 1
         return processed, errors

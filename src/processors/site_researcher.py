@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import json
-import os
+import time
 from datetime import datetime, timezone
 
-import yaml
 from sqlalchemy.orm import Session
 
+from src.clients.kafka import KafkaClient, load_kafka_config
 from src.clients.llm_client import create_embedding_client, create_llm_client
 from src.clients.metacritic import MetacriticClient
 from src.clients.playwright_client import PlaywrightClient
 from src.clients.ytdlp import YtDlpClient
 from src.db import Database
 from src.models import Research
+from src.services.events_service import EventsService
+from src.services.publisher_service import PublisherService
 from src.services.researcher_service import ResearcherService
 from src.utils.logger import RunLogger
 
@@ -23,11 +25,23 @@ class SiteResearcher:
     def __init__(self, config: dict) -> None:
         self.config = config
         self.db = Database(config["db"]["url"])
+        self.kafka_config = load_kafka_config(config)
+        self.kafka_client = KafkaClient(self.kafka_config)
+        self.events = EventsService(self.kafka_config.topics)
         self.rl = RunLogger(
             config["logging"]["dir"],
             config["logging"]["access_file"],
             config["logging"]["error_file"],
         )
+        self.publisher = PublisherService(
+            self.kafka_config,
+            self.kafka_client,
+            self.events,
+            error_callback=self.rl.write_error_file,
+        )
+        self.rl.attach_publisher(self.publisher)
+        if self.kafka_config.enabled:
+            self.kafka_client.check(timeout=self.kafka_config.startup_timeout)
         self.mc = MetacriticClient(config, self.rl)
         self.pw = PlaywrightClient(config, self.rl)
         self.llm = create_llm_client(config, self.rl)
@@ -35,18 +49,38 @@ class SiteResearcher:
         self.ytdlp = YtDlpClient(config, self.rl)
         self.service = ResearcherService(config, self.db, self.mc, self.rl, self.pw, self.llm, self.ytdlp)
 
+    @staticmethod
+    def _duration_ms(started: float) -> float:
+        return round((time.monotonic() - started) * 1000, 2)
+
     def research_new_game(self, trigger: str = "принудительно") -> None:
         """Шаг 1 (+ вложенный шаг 3): обход листинга, добавление новых игр, скоры и платформы."""
         started_at = datetime.now(timezone.utc)
         today = started_at.date()
+        run_started = time.monotonic()
+        self.rl.start_run()
         self.rl.info("research_new_game started")
-        self.rl.activity(
-            f"ЗАПУЩЕН РЕСЕРЧ ОПУБЛИКОВАННЫХ ИГР, {started_at.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"({trigger})"
+        start_message = (
+            f"ЗАПУЩЕН РЕСЕРЧ ОПУБЛИКОВАННЫХ ИГР, "
+            f"{started_at.strftime('%Y-%m-%d %H:%M:%S')} ({trigger})"
         )
+        self.rl.emit_event(
+            "run.started",
+            stage="system",
+            message=start_message,
+            data={"kind": "new_games", "trigger": trigger},
+        )
+        research_id: int | None = None
         try:
             with self.db.session() as session:
                 days_back = self.config["research"].get("days_back", 1)
+                collect_started = time.monotonic()
+                self.rl.emit_event(
+                    "stage.started",
+                    stage="collect",
+                    message="Начался сбор игр",
+                    data={"kind": "new_games"},
+                )
                 games = self.service.collect_today(today, days_back)
                 seen_slugs = set()
                 unique_games = []
@@ -55,14 +89,42 @@ class SiteResearcher:
                         seen_slugs.add(g.slug)
                         unique_games.append(g)
                 games = unique_games
+                self.rl.emit_event(
+                    "stage.finished",
+                    stage="collect",
+                    message="Сбор игр завершён",
+                    metrics={
+                        "duration_ms": self._duration_ms(collect_started),
+                        "total_found": len(games),
+                        "pages": self.service.last_page,
+                    },
+                )
+                for game in games:
+                    self.rl.emit_event(
+                        "game.discovered",
+                        stage="collect",
+                        message=f"найдена игра {game.title}",
+                        entity={
+                            "game_slug": game.slug,
+                            "game_title": game.title,
+                        },
+                        data={"source": "listing"},
+                    )
                 new_in_db, existing = self.service.split_new_in_db(session, games)
                 self.service.insert_games(session, new_in_db)
                 day_ids, new_in_db_ids = self.service.collect_ids(session, games, new_in_db, existing)
                 self.rl.info(f"new_in_db={len(new_in_db_ids)} enriching game pages")
-                self.rl.activity("\tНачался обход карточек игр")
                 prev_ids = self.db.get_last_research_ids(session, today)
                 new_in_research_ids = day_ids if prev_ids is None else [i for i in day_ids if i not in prev_ids]
                 research_id = self.service.save_research(session, day_ids, new_in_db_ids, new_in_research_ids, started_at)
+                enrich_started = time.monotonic()
+                self.rl.emit_event(
+                    "stage.started",
+                    stage="enrich",
+                    message="Начался обход карточек игр",
+                    entity={},
+                    research_id=research_id,
+                )
                 elapsed_phase = (datetime.now(timezone.utc) - started_at).total_seconds()
                 self.rl.info(
                     f"research finished: pages_done={self.service.last_page} "
@@ -78,111 +140,359 @@ class SiteResearcher:
                     "определены платформы, скоры, дата релиза, ссылки на похожие игры и карточку игры]"
                 ),
             )
+            self.rl.emit_event(
+                "stage.finished",
+                stage="enrich",
+                message="Обход карточек игр завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(enrich_started),
+                    "games": len(new_in_db),
+                },
+                research_id=research_id,
+            )
+            comments_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="comments",
+                message="Начался сбор комментариев",
+                research_id=research_id,
+            )
             new_comments = self.service.collect_comments(new_in_db_ids, research_id)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="comments",
+                message="Сбор комментариев завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(comments_started),
+                    "new_comments": new_comments,
+                },
+                research_id=research_id,
+            )
+            analyze_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="analyze",
+                message="Начался анализ комментариев",
+                research_id=research_id,
+            )
             processed, errors = self.service.analyze_comments(new_in_db_ids, research_id)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="analyze",
+                message="Анализ комментариев завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(analyze_started),
+                    "batches": processed,
+                    "errors": errors,
+                },
+                research_id=research_id,
+            )
             elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
             self.rl.info(
                 f"research_new_game finished: research_id={research_id} new_in_db={len(new_in_db_ids)} "
                 f"new_comments={new_comments} batches={processed} errors={errors} "
                 f"elapsed={elapsed:.1f}s"
             )
-            self.rl.activity(
-                f"ПРОЦЕСС РЕСЕРЧА ОПУБЛИКОВАННЫХ ИГР, ЗАПУЩЕННЫЙ {trigger.upper()}, ЗАВЕРШЕН\n"
-                f"{self.ACTIVITY_DIVIDER}"
+            self.rl.emit_event(
+                "run.finished",
+                stage="system",
+                message=(
+                    f"ПРОЦЕСС РЕСЕРЧА ОПУБЛИКОВАННЫХ ИГР, ЗАПУЩЕННЫЙ "
+                    f"{trigger.upper()}, ЗАВЕРШЕН\n{self.ACTIVITY_DIVIDER}"
+                ),
+                metrics={
+                    "duration_ms": self._duration_ms(run_started),
+                    "total_found": len(games),
+                    "pages_done": self.service.last_page,
+                    "new_in_research": len(new_in_research_ids),
+                    "new_in_db": len(new_in_db_ids),
+                    "new_comments": new_comments,
+                    "batches": processed,
+                    "errors": errors,
+                },
+                research_id=research_id,
             )
         except Exception as exc:
+            self.rl.emit_event(
+                "run.failed",
+                stage="system",
+                level="error",
+                status="failed",
+                message=f"research_new_game failed: {exc}",
+                error={"type": type(exc).__name__, "message": str(exc), "retryable": False},
+                metrics={"duration_ms": self._duration_ms(run_started)},
+                research_id=research_id,
+            )
             self.rl.error(f"research_new_game failed: {exc}")
             raise
 
     def research_upd_game(self, trigger: str = "принудительно") -> None:
         """Шаг 2: перечитывание скоров для игр, которые уже были в БД (new_in_research_ids − new_in_db_ids)."""
         started_at = datetime.now(timezone.utc)
+        run_started = time.monotonic()
+        self.rl.start_run()
         self.rl.info("research_upd_game started")
-        self.rl.activity(
-            f"ЗАПУЩЕН РЕСЕРЧ ОБНОВЛЕНИЯ ИГР, {started_at.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"({trigger})"
+        start_message = (
+            f"ЗАПУЩЕН РЕСЕРЧ ОБНОВЛЕНИЯ ИГР, "
+            f"{started_at.strftime('%Y-%m-%d %H:%M:%S')} ({trigger})"
         )
+        self.rl.emit_event(
+            "run.started",
+            stage="system",
+            message=start_message,
+            data={"kind": "update_games", "trigger": trigger},
+        )
+        research_id: int | None = None
         try:
             with self.db.session() as session:
                 research = self.db.get_last_research(session)
                 if research is None:
                     self.rl.info("research_upd_game: no researches yet, nothing to do")
+                    self.rl.emit_event(
+                        "run.finished",
+                        stage="system",
+                        status="skipped",
+                        message="research_upd_game: no researches yet, nothing to do",
+                        metrics={"duration_ms": self._duration_ms(run_started)},
+                    )
                     return
+                research_id = research.id
                 new_in_research_ids = json.loads(research.new_in_research_ids)
                 new_in_db_ids = json.loads(research.new_in_db_ids)
                 rest_ids = [i for i in new_in_research_ids if i not in new_in_db_ids]
+            enrich_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="enrich",
+                message="Начался обход обновлений игр",
+                research_id=research_id,
+            )
             self.service.fill_game_params(
                 rest_ids,
-                research.id,
+                research_id,
                 activity_template=(
                     "обновлены данные игры {title} "
                     "[скоры, дата релиза, ссылки на похожие игры и карточку игры]"
                 ),
             )
-            new_comments = self.service.collect_comments(rest_ids, research.id)
-            processed, errors = self.service.analyze_comments(rest_ids, research.id)
-            unsuccess = self.service.finalize_research(research.id)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="enrich",
+                message="Обновление данных игр завершено",
+                metrics={
+                    "duration_ms": self._duration_ms(enrich_started),
+                    "games": len(rest_ids),
+                },
+                research_id=research_id,
+            )
+            comments_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="comments",
+                message="Начался сбор комментариев",
+                research_id=research_id,
+            )
+            new_comments = self.service.collect_comments(rest_ids, research_id)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="comments",
+                message="Сбор комментариев завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(comments_started),
+                    "new_comments": new_comments,
+                },
+                research_id=research_id,
+            )
+            analyze_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="analyze",
+                message="Начался анализ комментариев",
+                research_id=research_id,
+            )
+            processed, errors = self.service.analyze_comments(rest_ids, research_id)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="analyze",
+                message="Анализ комментариев завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(analyze_started),
+                    "batches": processed,
+                    "errors": errors,
+                },
+                research_id=research_id,
+            )
+            unsuccess = self.service.finalize_research(research_id)
             with self.db.session() as session:
-                row = session.get(Research, research.id)
+                row = session.get(Research, research_id)
                 if row is not None:
                     row.ended_at = datetime.now(timezone.utc)
                     session.commit()
             elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
             self.rl.info(
-                f"research_upd_game finished: research_id={research.id} scores_rest={len(rest_ids)} "
+                f"research_upd_game finished: research_id={research_id} scores_rest={len(rest_ids)} "
                 f"new_comments={new_comments} batches={processed} errors={errors} "
                 f"unsuccess={len(unsuccess)} elapsed={elapsed:.1f}s"
             )
-            self.rl.activity(
-                f"ПРОЦЕСС РЕСЕРЧА ОБНОВЛЕНИЯ ИГР, ЗАПУЩЕННЫЙ {trigger.upper()}, ЗАВЕРШЕН\n"
-                f"{self.ACTIVITY_DIVIDER}"
+            self.rl.emit_event(
+                "run.finished",
+                stage="system",
+                message=(
+                    f"ПРОЦЕСС РЕСЕРЧА ОБНОВЛЕНИЯ ИГР, ЗАПУЩЕННЫЙ "
+                    f"{trigger.upper()}, ЗАВЕРШЕН\n{self.ACTIVITY_DIVIDER}"
+                ),
+                metrics={
+                    "duration_ms": self._duration_ms(run_started),
+                    "scores_rest": len(rest_ids),
+                    "new_comments": new_comments,
+                    "batches": processed,
+                    "errors": errors,
+                    "unsuccess": len(unsuccess),
+                },
+                research_id=research_id,
             )
         except Exception as exc:
+            self.rl.emit_event(
+                "run.failed",
+                stage="system",
+                level="error",
+                status="failed",
+                message=f"research_upd_game failed: {exc}",
+                error={"type": type(exc).__name__, "message": str(exc), "retryable": False},
+                metrics={"duration_ms": self._duration_ms(run_started)},
+                research_id=research_id,
+            )
             self.rl.error(f"research_upd_game failed: {exc}")
             raise
 
     def research_letsplay(self, game_ids: list[int] | None = None, trigger: str = "принудительно") -> None:
-        """Шаг 11: поиск летсплеев на YouTube и резюмирование субтитров через LLM.
-
-        game_ids=None → игры из последнего ресерча (запись в researches_letsplay НЕ создаём);
-        game_ids=массив (из попапа) → сначала save_research_letsplay, дальше стандартно;
-        пустой массив → ничего не делаем.
-        """
+        """Шаг 11: поиск летсплеев на YouTube и резюмирование субтитров через LLM."""
         started_at = datetime.now(timezone.utc)
+        run_started = time.monotonic()
+        self.rl.start_run()
         self.rl.info("research_letsplay started")
-        self.rl.activity(
-            f"ЗАПУЩЕН РЕСЕРЧ ЛЕТСПЛЕЕВ, {started_at.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"({trigger})"
+        start_message = (
+            f"ЗАПУЩЕН РЕСЕРЧ ЛЕТСПЛЕЕВ, "
+            f"{started_at.strftime('%Y-%m-%d %H:%M:%S')} ({trigger})"
         )
+        self.rl.emit_event(
+            "run.started",
+            stage="system",
+            message=start_message,
+            data={"kind": "letsplay", "trigger": trigger},
+        )
+        research_id: int | None = None
         try:
             with self.db.session() as session:
                 research = self.db.get_last_research(session)
                 if research is None:
                     self.rl.info("research_letsplay: no researches yet, nothing to do")
+                    self.rl.emit_event(
+                        "run.finished",
+                        stage="system",
+                        status="skipped",
+                        message="research_letsplay: no researches yet, nothing to do",
+                        metrics={"duration_ms": self._duration_ms(run_started)},
+                    )
                     return
+                research_id = research.id
                 if game_ids is None:
                     game_ids = json.loads(research.new_in_research_ids)
                 elif game_ids:
                     self.db.save_research_letsplay(session, game_ids)
             if not game_ids:
                 self.rl.info("research_letsplay: пустой массив игр, ничего не делаем")
+                self.rl.emit_event(
+                    "run.finished",
+                    stage="system",
+                    status="skipped",
+                    message="research_letsplay: пустой массив игр, ничего не делаем",
+                    metrics={"duration_ms": self._duration_ms(run_started)},
+                    research_id=research_id,
+                )
                 return
-            found, errors = self.service.find_letsplays(game_ids, research.id)
+            search_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="letsplay",
+                message="Начался поиск летсплеев",
+                data={"phase": "search"},
+                research_id=research_id,
+            )
+            found, errors = self.service.find_letsplays(game_ids, research_id)
             elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
             self.rl.info(
                 f"letsplay search finished: games={len(game_ids)} found={found} errors={errors} "
                 f"elapsed={elapsed:.1f}s"
             )
-            processed, sum_errors = self.service.summarize_letsplays(game_ids)
+            self.rl.emit_event(
+                "stage.finished",
+                stage="letsplay",
+                message="Поиск летсплеев завершён",
+                metrics={
+                    "duration_ms": self._duration_ms(search_started),
+                    "games": len(game_ids),
+                    "found": found,
+                    "errors": errors,
+                },
+                data={"phase": "search"},
+                research_id=research_id,
+            )
+            summary_started = time.monotonic()
+            self.rl.emit_event(
+                "stage.started",
+                stage="letsplay",
+                message="Началось резюмирование летсплеев",
+                data={"phase": "summary"},
+                research_id=research_id,
+            )
+            processed, sum_errors = self.service.summarize_letsplays(
+                game_ids, research_id=research_id
+            )
             elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
             self.rl.info(
                 f"letsplay summary finished: processed={processed} errors={sum_errors} "
                 f"elapsed={elapsed:.1f}s"
             )
-            self.rl.activity(
-                f"ПРОЦЕСС РЕСЕРЧА ЛЕТСПЛЕЕВ, ЗАПУЩЕННЫЙ {trigger.upper()}, ЗАВЕРШЕН\n"
-                f"{self.ACTIVITY_DIVIDER}"
+            self.rl.emit_event(
+                "stage.finished",
+                stage="letsplay",
+                message="Резюмирование летсплеев завершено",
+                metrics={
+                    "duration_ms": self._duration_ms(summary_started),
+                    "processed": processed,
+                    "errors": sum_errors,
+                },
+                data={"phase": "summary"},
+                research_id=research_id,
+            )
+            self.rl.emit_event(
+                "run.finished",
+                stage="system",
+                message=(
+                    f"ПРОЦЕСС РЕСЕРЧА ЛЕТСПЛЕЕВ, ЗАПУЩЕННЫЙ "
+                    f"{trigger.upper()}, ЗАВЕРШЕН\n{self.ACTIVITY_DIVIDER}"
+                ),
+                metrics={
+                    "duration_ms": self._duration_ms(run_started),
+                    "games": len(game_ids),
+                    "found": found,
+                    "search_errors": errors,
+                    "processed": processed,
+                    "summary_errors": sum_errors,
+                },
+                research_id=research_id,
             )
         except Exception as exc:
+            self.rl.emit_event(
+                "run.failed",
+                stage="system",
+                level="error",
+                status="failed",
+                message=f"research_letsplay failed: {exc}",
+                error={"type": type(exc).__name__, "message": str(exc), "retryable": False},
+                metrics={"duration_ms": self._duration_ms(run_started)},
+                research_id=research_id,
+            )
             self.rl.error(f"research_letsplay failed: {exc}")
             raise

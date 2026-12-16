@@ -34,15 +34,21 @@ letsplay:
   pause_between_requests: 5  # пауза между играми при обходе летсплеев (сек)
 
 broker:
-  enabled: false           # этап 1: Redpanda установлена, телеметрия ещё не пишется
+  enabled: false           # включить, чтобы публиковать телеметрию в Redpanda
   bootstrap_servers: localhost:19092   # external listener из docker-compose.yml
   client_id: metacritic-research
   consumer_group: metacritic-live-log
+  startup_timeout_seconds: 2.0
+  retry_interval_seconds: 5.0
+  delivery_timeout_seconds: 5.0
+  health_check_interval_seconds: 30.0
+  consumer_auto_offset_reset: earliest   # earliest: догонять накопленные сообщения после простоя
+  consumer_order_window_ms: 300          # окно сортировки и ожидания границ этапов/процессов
   security:
     enabled: true
     mechanism: SCRAM-SHA-256
-    username_env: KAFKA_SASL_USERNAME
-    password_env: KAFKA_SASL_PASSWORD
+    username_env: REDPANDA_ADMIN_USER
+    password_env: REDPANDA_ADMIN_PASSWORD
   topics:
     runs: telemetry.runs
     game_cards: telemetry.game_cards
@@ -80,8 +86,7 @@ logging:
   dir: logs
   access_file: access.log
   error_file: error.log
-  activity_file: activity.log
-  activity_to_file: true   # этап 2 переключит на false (activity → Kafka/SSE)
+  # activity_file/activity.log deprecated: activity идёт только через Kafka/SSE
 
 schedule:
   enabled: true
