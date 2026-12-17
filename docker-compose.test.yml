@@ -1,0 +1,24 @@
+name: metacritic-research
+
+services:
+  redpanda:
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092,testproxy://0.0.0.0:29093
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${REDPANDA_KAFKA_PORT:-19092},testproxy://localhost:29092
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+      - --set
+      - redpanda.enable_sasl=true
+      - --set
+      - redpanda.superusers=${REDPANDA_ADMIN_USER:-admin}
+    ports:
+      - "127.0.0.1:${REDPANDA_TEST_KAFKA_PORT:-29093}:29093"

@@ -92,6 +92,33 @@ docker compose up -d --build
 
 Если меняешь `REDPANDA_KAFKA_PORT`, поменяй и `broker.bootstrap_servers` в `config.yaml`.
 
+### Тестовый режим с прокси-контуром
+
+Для интеграционных тестов консьюмера, которым нужна временная недоступность брокера, есть два режима запуска.
+
+Обычный/боевой режим — тестового listener нет:
+
+```bash
+docker compose up -d
+```
+
+Тестовый режим — дополнительно поднимается listener `testproxy` на `29093`, который анонсирует
+клиентам адрес прокси `localhost:29092`. Штатные `9092` и `19092` продолжают работать:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d
+```
+
+В тестовом режиме pytest-фикстура поднимает `FaultProxy` на `127.0.0.1:29092` и проксирует его
+в `127.0.0.1:29093`. Выключить тестовый режим и вернуться к обычному:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml stop redpanda
+docker compose up -d --force-recreate redpanda
+```
+
+`down` без `-v` данные Redpanda сохраняет.
+
 ## Авторизация
 
 Kafka API защищён SASL/SCRAM. Пользователи и ACL создаются хуком `init-auth.sh` при старте.

@@ -60,6 +60,9 @@ class OrderedEventBuffer:
         self.window_seconds = max(0.0, float(window_seconds))
         self._pending: list[BufferedEvent] = []
         self._sequence = 0
+        self._process_orders: dict[str, tuple[float, int]] = {}
+        self._started_processes: set[str] = set()
+        self._awaiting_finish: dict[str, float] = {}
 
     def add(
         self,
@@ -70,17 +73,24 @@ class OrderedEventBuffer:
         offset: int,
         received_at: float | None = None,
     ) -> None:
-        self._pending.append(
-            BufferedEvent(
-                event=event,
-                topic=topic,
-                partition=partition,
-                offset=offset,
-                received_at=time.monotonic() if received_at is None else received_at,
-                sequence=self._sequence,
-            )
+        item = BufferedEvent(
+            event=event,
+            topic=topic,
+            partition=partition,
+            offset=offset,
+            received_at=time.monotonic() if received_at is None else received_at,
+            sequence=self._sequence,
         )
+        self._pending.append(item)
         self._sequence += 1
+        key = process_key(event)
+        order = self._order_key(item)
+        if event.get("event_type") == "run.started":
+            self._started_processes.add(key)
+            self._awaiting_finish.pop(key, None)
+            self._process_orders[key] = order
+        else:
+            self._process_orders.setdefault(key, order)
 
     def pending_count(self) -> int:
         return len(self._pending)
@@ -91,46 +101,78 @@ class OrderedEventBuffer:
         *,
         force: bool = False,
     ) -> list[ReadyEvent]:
-        if not self._pending:
+        if not self._pending and not self._awaiting_finish:
             return []
         current = time.monotonic() if now is None else now
         ready: list[ReadyEvent] = []
 
-        while self._pending:
+        while self._pending or self._awaiting_finish:
             groups = self._group_pending()
+            keys = set(groups) | set(self._awaiting_finish)
             ordered_keys = sorted(
-                groups,
-                key=lambda key: self._process_order_key(groups[key]),
+                keys,
+                key=lambda key: self._process_orders.get(
+                    key,
+                    (float("inf"), 0),
+                ),
             )
             emitted = False
+            released_awaiting = False
             for key in ordered_keys:
-                selected = self._select_process_events(
-                    groups[key],
-                    now=current,
-                    force=force,
-                )
-                if selected:
-                    ready.extend(
-                        ReadyEvent(
-                            event=item.event,
-                            topic=item.topic,
-                            partition=item.partition,
-                            offset=item.offset,
-                        )
-                        for item in selected
+                events = groups.get(key, [])
+                if events:
+                    selected = self._select_process_events(
+                        events,
+                        now=current,
+                        force=force,
                     )
-                    selected_sequences = {item.sequence for item in selected}
-                    self._pending = [
-                        item
-                        for item in self._pending
-                        if item.sequence not in selected_sequences
-                    ]
-                    emitted = True
-                if any(
-                    process_key(item.event) == key for item in self._pending
-                ):
+                    if selected:
+                        ready.extend(
+                            ReadyEvent(
+                                event=item.event,
+                                topic=item.topic,
+                                partition=item.partition,
+                                offset=item.offset,
+                            )
+                            for item in selected
+                        )
+                        selected_sequences = {item.sequence for item in selected}
+                        self._pending = [
+                            item
+                            for item in self._pending
+                            if item.sequence not in selected_sequences
+                        ]
+                        emitted = True
+                        if any(
+                            item.event.get("event_type") == "run.finished"
+                            for item in selected
+                        ):
+                            self._started_processes.discard(key)
+                            self._awaiting_finish.pop(key, None)
+                        elif (
+                            key in self._started_processes
+                            and not any(
+                                process_key(item.event) == key
+                                for item in self._pending
+                            )
+                        ):
+                            self._awaiting_finish[key] = current
+                if any(process_key(item.event) == key for item in self._pending):
                     break
-            if not emitted:
+                if key in self._awaiting_finish:
+                    if force or (
+                        self.window_seconds <= 0.0
+                        or current - self._awaiting_finish[key]
+                        >= self.window_seconds
+                    ):
+                        self._awaiting_finish.pop(key, None)
+                        self._started_processes.discard(key)
+                        released_awaiting = True
+                        continue
+                    break
+            if not emitted and not released_awaiting:
+                break
+            if not self._pending and not self._awaiting_finish:
                 break
         return ready
 
@@ -210,24 +252,17 @@ class OrderedEventBuffer:
                 stage_start_ts[stage] = self._order_key(first)
             stage_order = sorted(stages, key=lambda stage: stage_start_ts[stage])
 
-        for index, stage in enumerate(stage_order):
+        for stage in stage_order:
             items = stages[stage]
             if not items:
                 continue
-            has_finish = any(
-                item.event.get("event_type") == "stage.finished"
-                for item in items
-            )
-            later_pending = any(stages[later] for later in stage_order[index + 1 :])
             age = now - min(item.received_at for item in items)
             expired = (
                 force
                 or self.window_seconds <= 0.0
                 or age >= self.window_seconds
             )
-            if later_pending and not has_finish and not expired:
-                break
-            if not has_finish and not expired:
+            if not expired:
                 break
             selected.extend(self._sort_stage_events(items))
 

@@ -56,7 +56,12 @@ def test_process_key_uses_run_id_and_falls_back_to_game_key():
 
 def test_stage_barrier_holds_next_stage_until_finished():
     buffer = OrderedEventBuffer(window_seconds=10.0)
-    add(buffer, event("run.started", occurred_at="2026-12-16T10:00:00.000Z"), 0)
+    add(
+        buffer,
+        event("run.started", occurred_at="2026-12-16T10:00:00.000Z"),
+        0,
+        received_at=0.0,
+    )
     add(
         buffer,
         event(
@@ -65,6 +70,7 @@ def test_stage_barrier_holds_next_stage_until_finished():
             occurred_at="2026-12-16T10:00:01.000Z",
         ),
         1,
+        received_at=0.0,
     )
     add(
         buffer,
@@ -75,6 +81,7 @@ def test_stage_barrier_holds_next_stage_until_finished():
             message="added",
         ),
         2,
+        received_at=0.0,
     )
     add(
         buffer,
@@ -85,6 +92,7 @@ def test_stage_barrier_holds_next_stage_until_finished():
             message="collected",
         ),
         3,
+        received_at=9.0,
     )
     add(
         buffer,
@@ -94,9 +102,10 @@ def test_stage_barrier_holds_next_stage_until_finished():
             occurred_at="2026-12-16T10:00:03.000Z",
         ),
         4,
+        received_at=0.0,
     )
 
-    first = buffer.release(now=0.0)
+    first = buffer.release(now=10.0)
     assert [item.event["event_type"] for item in first] == [
         "run.started",
         "stage.started",
@@ -105,9 +114,93 @@ def test_stage_barrier_holds_next_stage_until_finished():
     ]
     assert buffer.pending_count() == 1
 
-    second = buffer.release(now=10.0)
+    second = buffer.release(now=20.0)
     assert [item.event["event_type"] for item in second] == [
         "comments.collected"
+    ]
+
+
+def test_process_waits_for_run_finished_before_next_process():
+    buffer = OrderedEventBuffer(window_seconds=10.0)
+    add(
+        buffer,
+        event(
+            "run.started",
+            run_id="R1",
+            occurred_at="2026-12-16T10:00:00.000Z",
+        ),
+        0,
+        received_at=0.0,
+    )
+    add(
+        buffer,
+        event(
+            "stage.started",
+            run_id="R1",
+            stage="enrich",
+            occurred_at="2026-12-16T10:00:01.000Z",
+        ),
+        1,
+        received_at=0.0,
+    )
+    add(
+        buffer,
+        event(
+            "stage.finished",
+            run_id="R1",
+            stage="enrich",
+            occurred_at="2026-12-16T10:00:02.000Z",
+        ),
+        2,
+        received_at=0.0,
+    )
+    add(
+        buffer,
+        event(
+            "run.started",
+            run_id="R2",
+            occurred_at="2026-12-16T10:00:01.000Z",
+        ),
+        3,
+        received_at=0.0,
+    )
+    add(
+        buffer,
+        event(
+            "run.finished",
+            run_id="R2",
+            occurred_at="2026-12-16T10:00:04.000Z",
+        ),
+        4,
+        received_at=0.0,
+    )
+
+    first = buffer.release(now=10.0)
+    assert [
+        (item.event["run_id"], item.event["event_type"]) for item in first
+    ] == [
+        ("R1", "run.started"),
+        ("R1", "stage.started"),
+        ("R1", "stage.finished"),
+    ]
+
+    add(
+        buffer,
+        event(
+            "run.finished",
+            run_id="R1",
+            occurred_at="2026-12-16T10:00:03.000Z",
+        ),
+        5,
+        received_at=10.0,
+    )
+    second = buffer.release(now=10.1)
+    assert [
+        (item.event["run_id"], item.event["event_type"]) for item in second
+    ] == [
+        ("R1", "run.finished"),
+        ("R2", "run.started"),
+        ("R2", "run.finished"),
     ]
 
 

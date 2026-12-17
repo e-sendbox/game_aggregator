@@ -58,6 +58,7 @@ class ConsumerService:
         self._lock = threading.Lock()
         self._offsets_lock = threading.Lock()
         self._processed_offsets: dict[tuple[str, int], int] = {}
+        self._committed_offsets: dict[tuple[str, int], int] = {}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._consumer: Consumer | None = None
@@ -132,14 +133,27 @@ class ConsumerService:
     def _commit_processed(self) -> None:
         with self._offsets_lock:
             snapshot = dict(self._processed_offsets)
-        if not snapshot:
+            to_commit = {
+                key: value
+                for key, value in snapshot.items()
+                if value > self._committed_offsets.get(key, -1)
+            }
+            already_committed = [
+                key
+                for key, value in snapshot.items()
+                if value <= self._committed_offsets.get(key, -1)
+            ]
+            for key in already_committed:
+                if self._processed_offsets.get(key) == snapshot[key]:
+                    del self._processed_offsets[key]
+        if not to_commit:
             return
         consumer = self._consumer
         if consumer is None:
             return
         offsets = [
             TopicPartition(topic, partition, next_offset)
-            for (topic, partition), next_offset in sorted(snapshot.items())
+            for (topic, partition), next_offset in sorted(to_commit.items())
         ]
         try:
             consumer.commit(asynchronous=False, offsets=offsets)
@@ -147,7 +161,11 @@ class ConsumerService:
             self._log_error(f"kafka consumer commit failed: {exc}")
             return
         with self._offsets_lock:
-            for key, next_offset in snapshot.items():
+            for key, next_offset in to_commit.items():
+                self._committed_offsets[key] = max(
+                    self._committed_offsets.get(key, -1),
+                    next_offset,
+                )
                 if self._processed_offsets.get(key) == next_offset:
                     del self._processed_offsets[key]
 
@@ -239,7 +257,6 @@ class ConsumerService:
                     self._halt(exc)
                     return messages, True
                 self._commit_processed()
-                self._close_consumer()
                 self._stop_event.wait(
                     min(1.0, self.config.retry_interval)
                 )
