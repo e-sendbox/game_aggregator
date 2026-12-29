@@ -22,3 +22,24 @@ services:
       - redpanda.superusers=${REDPANDA_ADMIN_USER:-admin}
     ports:
       - "127.0.0.1:${REDPANDA_TEST_KAFKA_PORT:-29093}:29093"
+
+  redis-test:
+    image: redis:${REDIS_VERSION:-7.4-alpine}
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - always
+    ports:
+      - "127.0.0.1:${REDIS_TEST_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+    mem_limit: 128m
+    restart: unless-stopped
