@@ -57,6 +57,22 @@ class PlaywrightClient:
                 await browser.close()
 
     async def get_reviews(self, url: str, platform_name: str, limit: int) -> str:
+        ready_js = """
+        (platform) => {
+            const cards = Array.from(
+                document.querySelectorAll('[data-testid="review-card"]')
+            );
+            const trigger = document.querySelector('[data-testid="dropdown-v2-trigger"]');
+            const triggerText = trigger ? trigger.textContent.trim() : '';
+            if (cards.length === 0) {
+                return triggerText === platform;
+            }
+            return cards.every((card) => {
+                const node = card.querySelector('[data-testid="review-platform"]');
+                return node ? node.textContent.trim() === platform : false;
+            });
+        }
+        """
         async with async_playwright() as p:
             browser, page = await self._open_page(p, url)
             try:
@@ -65,12 +81,16 @@ class PlaywrightClient:
                 await self._ensure_no_cookie_banner(page)
                 option = page.locator('[data-testid="dropdown-v2-option"]', has_text=platform_name).first
                 await option.click(timeout=10000)
-                await page.wait_for_timeout(4000)
+                await page.wait_for_function(
+                    ready_js,
+                    arg=platform_name,
+                    timeout=self.timeout,
+                )
                 cards = page.locator('[data-testid="review-card"]')
-                count = min(await cards.count(), limit)
-                html = ""
-                for i in range(count):
-                    html += await cards.nth(i).evaluate("el => el.outerHTML") + "\n"
-                return html
+                htmls = await cards.evaluate_all(
+                    "(els, limit) => els.slice(0, limit).map(el => el.outerHTML)",
+                    limit,
+                )
+                return "".join(html + "\n" for html in htmls)
             finally:
                 await browser.close()

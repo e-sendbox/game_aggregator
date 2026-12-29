@@ -12,15 +12,12 @@ class RunLogger:
         log_dir: str,
         access_file: str,
         error_file: str,
-        activity_file: str = "activity.log",
         publisher: Any | None = None,
         run_id: str | None = None,
     ) -> None:
         os.makedirs(log_dir, exist_ok=True)
         self.access_path = os.path.join(log_dir, access_file)
         self.error_path = os.path.join(log_dir, error_file)
-        # activity_file deprecated: activity.log больше не ведётся.
-        self.activity_path = os.path.join(log_dir, activity_file)
         self.access_fh = open(self.access_path, "a", encoding="utf-8")
         self.error_fh = open(self.error_path, "a", encoding="utf-8")
         self.publisher = publisher
@@ -72,14 +69,6 @@ class RunLogger:
                 "retryable": retryable,
             },
             data=data,
-        )
-
-    def activity(self, message: str) -> None:
-        # Deprecated: activity.log не ведётся. Оставлено для совместимости вызовов.
-        self.emit_event(
-            "stage.progress",
-            stage="system",
-            message=message,
         )
 
     def emit_event(

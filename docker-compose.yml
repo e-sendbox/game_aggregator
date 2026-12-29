@@ -79,6 +79,34 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  redis:
+    image: redis:${REDIS_VERSION:-7.4-alpine}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    mem_limit: 256m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   console:
     image: redpandadata/console:${CONSOLE_VERSION:-v3.15.0}
     profiles: ["console"]
@@ -104,3 +132,4 @@ services:
 
 volumes:
   redpanda-data:
+  redis-data:

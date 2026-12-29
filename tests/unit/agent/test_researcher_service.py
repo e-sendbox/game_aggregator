@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta, timezone
 
+import pytest
+
 from src.clients.metacritic import MetacriticClient
+from src.clients.redis import RedisConfig, RedisStreamClient
 from src.models import Analysis, Comment, Game, GameParam, Platform, PlatformRelation, Research
 from src.services.researcher_service import ResearcherService
-from tests.unit.agent.conftest import FIXTURES, FakeMc
+from tests.unit.agent.conftest import FIXTURES, FakeMc, FakeRedisClient
 
 
 def _add_game(db, slug="game-1", title="Game 1") -> int:
@@ -45,75 +48,317 @@ def _add_comment(db, game_id, platform_id, quote, review_type="user", author="us
         session.commit()
 
 
-def test_split_new_in_db(service, db):
-    """Проверяет: деление найденных игр на новые и уже существующие."""
-    gid = _add_game(db, "existing")
-    from src.services.parser_service import ParsedGame
-    games = [
-        ParsedGame("existing", "Existing", "https://x/game/existing/", date(2026, 8, 15)),
-        ParsedGame("new-one", "New One", "https://x/game/new-one/", date(2026, 8, 15)),
-    ]
-    with db.session() as session:
-        new, existing = service.split_new_in_db(session, games)
-    assert [g.slug for g in new] == ["new-one"]
-    assert [g.slug for g in existing] == ["existing"]
+def test_load_games_for_enrichment_preserves_order_and_db_id(service, db):
+    first_id = _add_game(db, "first", "First")
+    second_id = _add_game(db, "second", "Second")
+
+    games = service.load_games_for_enrichment([second_id, first_id])
+
+    assert [game.slug for game in games] == ["second", "first"]
+    assert [game.title for game in games] == ["Second", "First"]
+    assert [game.db_id for game in games] == [second_id, first_id]
+    assert games[0].url.endswith("/game/second/")
+
+    with pytest.raises(RuntimeError, match="games not found"):
+        service.load_games_for_enrichment([999999])
 
 
-def test_collect_today_days_back(service, mc):
-    """Проверяет: days_back=2 — окно [вчера..сегодня] применяется к ЛИСТИНГУ, карусель вне окна."""
-    today = date(2026, 8, 15)
-    window = service.collect_today(today, days_back=2)
-    assert window
-    carousel = service.parser.parse_new_releases(
-        (FIXTURES / "home_page.html").read_text(encoding="utf-8"),
-        "https://www.metacritic.com",
+def _collect_redis_client(fake_redis_client: FakeRedisClient) -> RedisStreamClient:
+    return RedisStreamClient(
+        RedisConfig(stream="research:collect"),
+        client=fake_redis_client,
     )
-    carousel_slugs = {g.slug for g in carousel}
-    listing = [g for g in window if g.slug not in carousel_slugs]
-    assert listing
-    assert all(today - timedelta(days=1) <= g.release_date_list <= today for g in listing)
-    assert any(g.release_date_list == today - timedelta(days=1) for g in listing)
 
 
-def test_collect_today_includes_carousel(service, mc):
-    """Проверяет: общий массив начинается с карусели New Releases (20 игр без фильтра), затем листинг."""
-    today = date(2026, 8, 18)
-    games = service.collect_today(today, days_back=1)
-    assert len(games) >= 20
-    carousel_slugs = {"the-sinking-city-2", "lootbound", "madden-nfl-27"}
-    assert carousel_slugs.issubset({g.slug for g in games})
-    assert games[0].slug == "the-sinking-city-2"
-    assert mc.calls[0].endswith("/game/")
-
-
-def test_first_research_pool_is_day_ids(service, db):
-    """Проверяет: первый ресерч дня (prev_ids is None) → new_in_research_ids = day_ids, даже если игры уже в БД."""
-    gid = _add_game(db, "existing")
-    from src.services.parser_service import ParsedGame
-    games = [
-        ParsedGame("existing", "Existing", "https://x/game/existing/", date(2026, 8, 15)),
-        ParsedGame("new-one", "New One", "https://x/game/new-one/", date(2026, 8, 15)),
+def _entries(fake_redis_client: FakeRedisClient) -> list[dict[str, str]]:
+    return [
+        fields
+        for _, fields in fake_redis_client.streams.get("research:collect", [])
     ]
-    with db.session() as session:
-        new_in_db, existing = service.split_new_in_db(session, games)
-        service.insert_games(session, new_in_db)
-        day_ids, new_in_db_ids = service.collect_ids(session, games, new_in_db, existing)
-        prev_ids = db.get_last_research_ids(session, date(2026, 8, 15))
-        new_in_research_ids = day_ids if prev_ids is None else [i for i in day_ids if i not in prev_ids]
-    assert prev_ids is None
-    assert new_in_db_ids == [gid + 1]
-    assert new_in_research_ids == day_ids
-    assert len(new_in_research_ids) == 2
+
+
+def test_collect_to_redis_writes_only_page_entries(
+    service,
+    fake_redis_client,
+):
+    service.config["research"]["max_pages"] = 2
+    service.redis = _collect_redis_client(fake_redis_client)
+    today = date(2026, 8, 15)
+
+    summary = service.collect_to_redis("run-test", today, days_back=2)
+
+    entries = _entries(fake_redis_client)
+    assert [entry["kind"] for entry in entries] == ["page", "page", "page"]
+    assert [(page["source"], page["page"]) for page in entries] == [
+        ("carousel", "0"),
+        ("listing", "1"),
+        ("listing", "2"),
+    ]
+    carousel_games = json.loads(entries[0]["games"])
+    assert len(carousel_games) == 20
+    assert carousel_games[0]["slug"] == "the-sinking-city-2"
+    listing_games = json.loads(entries[1]["games"])
+    assert listing_games
+    assert all(
+        "2026-08-14" <= game["release_date_list"] <= "2026-08-15"
+        for game in listing_games
+    )
+
+    total_found = sum(len(json.loads(page["games"])) for page in entries)
+    assert summary == {
+        "run_id": "run-test",
+        "pages": 3,
+        "total_found": total_found,
+        "parse_errors_total": 0,
+        "last_page": 2,
+    }
+    assert all(entry["kind"] == "page" for entry in entries)
+    assert not hasattr(fake_redis_client, "hashes")
+
+
+class _BrokenCarouselMc(FakeMc):
+    def get_slow(self, url: str) -> str:
+        if url.endswith("/game/"):
+            self.calls.append(url)
+            raise RuntimeError("carousel down")
+        return super().get_slow(url)
+
+
+class _BrokenListingMc(FakeMc):
+    def get_slow(self, url: str) -> str:
+        if "browse/game" in url:
+            self.calls.append(url)
+            raise RuntimeError("listing down")
+        return super().get_slow(url)
+
+
+def test_collect_to_redis_writes_carousel_parse_error_and_continues(
+    service,
+    fake_redis_client,
+):
+    service.config["research"]["max_pages"] = 1
+    service.mc = _BrokenCarouselMc()
+    service.redis = _collect_redis_client(fake_redis_client)
+
+    summary = service.collect_to_redis(
+        "run-carousel-error",
+        date(2026, 8, 15),
+        days_back=1,
+    )
+
+    entries = _entries(fake_redis_client)
+    assert [entry["kind"] for entry in entries] == ["page", "page"]
+    assert entries[0]["source"] == "carousel"
+    assert entries[0]["page"] == "0"
+    assert entries[0]["games"] == "[]"
+    assert entries[0]["error"] == "carousel down"
+    assert summary["pages"] == 2
+
+
+class _SecondListingPageBrokenMc(FakeMc):
+    def get_slow(self, url: str) -> str:
+        if "browse/game" in url and "page=2" in url:
+            self.calls.append(url)
+            raise RuntimeError("page 2 down")
+        return super().get_slow(url)
+
+
+def test_collect_to_redis_listing_error_does_not_write_failed_page(
+    service,
+    fake_redis_client,
+):
+    service.mc = _BrokenListingMc()
+    service.redis = _collect_redis_client(fake_redis_client)
+
+    with pytest.raises(RuntimeError, match="collect failed at page 1: listing down"):
+        service.collect_to_redis(
+            "run-listing-error",
+            date(2026, 8, 15),
+            days_back=1,
+        )
+
+    entries = _entries(fake_redis_client)
+    assert [entry["source"] for entry in entries] == ["carousel"]
+    assert entries[0]["page"] == "0"
+
+
+def test_collect_to_redis_listing_error_on_page_two_keeps_early_pages(
+    service,
+    fake_redis_client,
+):
+    service.config["research"]["max_pages"] = 2
+    service.mc = _SecondListingPageBrokenMc()
+    service.redis = _collect_redis_client(fake_redis_client)
+
+    with pytest.raises(RuntimeError, match="collect failed at page 2: page 2 down"):
+        service.collect_to_redis(
+            "run-listing-page2-error",
+            date(2026, 8, 15),
+            days_back=2,
+        )
+
+    entries = _entries(fake_redis_client)
+    assert [(entry["source"], entry["page"]) for entry in entries] == [
+        ("carousel", "0"),
+        ("listing", "1"),
+    ]
+
+
+class _MalformedListingMc(FakeMc):
+    def get_slow(self, url: str) -> str:
+        if "browse/game" not in url:
+            return super().get_slow(url)
+        self.calls.append(url)
+        if "page=2" in url:
+            return (
+                '<div data-testid="filter-results">'
+                '<a href="/game/old-game/">'
+                '<span data-title="Old"></span>'
+                '<div class="text-uppercase"><span>Aug 01, 2020</span></div>'
+                "</a></div>"
+            )
+        return (
+            '<div data-testid="filter-results">'
+            '<a href="/game/valid-card/">'
+            '<span data-title="Valid"></span>'
+            '<div class="text-uppercase"><span>Aug 15, 2026</span></div>'
+            "</a>"
+            '<a href="/game/no-title/"></a>'
+            "</div>"
+        )
+
+
+class _EmptyListingMc(FakeMc):
+    def get_slow(self, url: str) -> str:
+        if "browse/game" in url:
+            self.calls.append(url)
+            return "<html><body>no cards</body></html>"
+        return super().get_slow(url)
+
+
+def test_collect_to_redis_writes_card_parse_errors_and_completes(
+    service,
+    fake_redis_client,
+):
+    service.mc = _MalformedListingMc()
+    service.redis = _collect_redis_client(fake_redis_client)
+
+    summary = service.collect_to_redis(
+        "run-card-errors",
+        date(2026, 8, 15),
+        days_back=1,
+    )
+
+    entries = _entries(fake_redis_client)
+    assert [entry["kind"] for entry in entries] == ["page", "page", "page"]
+    listing_page = entries[1]
+    assert [game["slug"] for game in json.loads(listing_page["games"])] == [
+        "valid-card"
+    ]
+    parse_errors = json.loads(listing_page["parse_errors"])
+    assert parse_errors == [
+        {
+            "scope": "card",
+            "reason": "missing_title",
+            "index": 1,
+            "href": "/game/no-title/",
+        }
+    ]
+    assert summary["parse_errors_total"] == 1
+
+
+def test_collect_to_redis_fails_on_empty_listing_page(
+    service,
+    fake_redis_client,
+):
+    service.mc = _EmptyListingMc()
+    service.redis = _collect_redis_client(fake_redis_client)
+
+    with pytest.raises(RuntimeError, match="cards_not_found"):
+        service.collect_to_redis(
+            "run-empty-listing",
+            date(2026, 8, 15),
+            days_back=1,
+        )
+
+    entries = _entries(fake_redis_client)
+    assert [entry["kind"] for entry in entries] == ["page", "page"]
+    failed = entries[1]
+    assert failed["page"] == "1"
+    assert failed["games"] == "[]"
+    assert failed["error"] == "cards_not_found"
+    assert json.loads(failed["parse_errors"]) == [
+        {"scope": "page", "reason": "cards_not_found"}
+    ]
+
+
+def test_collect_to_redis_retries_transient_page_write_failure(
+    service,
+    fake_redis_client,
+):
+    service.config["research"]["max_pages"] = 1
+    service.redis = _collect_redis_client(fake_redis_client)
+    fake_redis_client.fail_xadd_before_write = 1
+
+    summary = service.collect_to_redis(
+        "run-transient-redis",
+        date(2026, 8, 15),
+        days_back=1,
+    )
+
+    entries = _entries(fake_redis_client)
+    assert [(entry["source"], entry["page"]) for entry in entries] == [
+        ("carousel", "0"),
+        ("listing", "1"),
+    ]
+    assert summary["pages"] == 2
+    assert fake_redis_client.xadd_attempts == 3
+
+
+def test_collect_to_redis_keeps_early_pages_when_redis_fails_permanently(
+    service,
+    fake_redis_client,
+):
+    class FailAfterFirstWriteRedis(FakeRedisClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.successful_writes = 0
+
+        def xadd(self, stream: str, fields: dict[str, str]) -> str:
+            if self.successful_writes >= 1:
+                self.xadd_attempts += 1
+                raise ConnectionError("redis xadd unavailable")
+            self.successful_writes += 1
+            return super().xadd(stream, fields)
+
+    fake = FailAfterFirstWriteRedis()
+    service.config["research"]["max_pages"] = 1
+    service.redis = RedisStreamClient(
+        RedisConfig(stream="research:collect", page_write_attempts=3),
+        client=fake,
+    )
+
+    with pytest.raises(ConnectionError, match="redis xadd unavailable"):
+        service.collect_to_redis(
+            "run-permanent-redis",
+            date(2026, 8, 15),
+            days_back=1,
+        )
+
+    entries = _entries(fake)
+    assert [(entry["source"], entry["page"]) for entry in entries] == [
+        ("carousel", "0")
+    ]
+    assert fake.xadd_attempts == 4
 
 
 def test_enrich_game_cards_updates_both_tables(service, db, mc):
     """Проверяет: единый проход обновляет и games (developer/description), и game_param (скоры), пишет связи платформ."""
     from src.services.parser_service import ParsedGame
+    game_id = _add_game(db, "witchpop", "Witchpop")
     game = ParsedGame("witchpop", "Witchpop", "https://www.metacritic.com/game/witchpop/",
                       date(2026, 8, 15))
-    with db.session() as session:
-        service.insert_games(session, [game])
-        service.collect_ids(session, [game], [game], [])
+    game.db_id = game_id
     platforms = service.enrich_game_cards([game], research_id=1)
     assert game.db_id is not None
     assert platforms == {game.db_id: ["PC"]}
@@ -164,13 +409,49 @@ def test_save_new_comments_dedup(service, db):
     assert second == 0
 
 
-def test_save_research_returns_id(service, db):
-    """Проверяет: save_research возвращает id созданного ресерча."""
+def test_save_new_comments_dedup_within_one_batch(service, db):
+    """Проверяет: одинаковые цитаты внутри одного батча сохраняются один раз."""
+    gid = _add_game(db)
+    pid = _add_platform(db)
+    reviews = [
+        {"author": "u1", "publication": None, "date": "Aug 15, 2026",
+         "quote": "same text", "platform": "PC", "review_url": "/user/u1/"},
+        {"author": "u2", "publication": None, "date": "Aug 15, 2026",
+         "quote": "same text", "platform": "PC", "review_url": "/user/u2/"},
+    ]
+
+    saved = service._save_new_comments(gid, "user", pid, reviews)
+
+    assert saved == 1
     with db.session() as session:
-        research_id = service.save_research(session, [1], [1], [1], datetime.now(timezone.utc))
-    assert research_id is not None
+        rows = session.query(Comment).filter_by(game_id=gid, type="user").all()
+        assert len(rows) == 1
+        assert rows[0].quote == "same text"
+
+
+def test_save_new_comments_dedup_mixed_batch(service, db):
+    """Проверяет: смешанный батч с существующей и новой цитатой сохраняет только новую."""
+    gid = _add_game(db)
+    pid = _add_platform(db)
+    _add_comment(db, gid, pid, "already stored")
+    reviews = [
+        {"author": "u1", "publication": None, "date": "Aug 15, 2026",
+         "quote": "already stored", "platform": "PC", "review_url": "/user/u1/"},
+        {"author": "u2", "publication": None, "date": "Aug 15, 2026",
+         "quote": "fresh text", "platform": "PC", "review_url": "/user/u2/"},
+        {"author": "u3", "publication": None, "date": "Aug 15, 2026",
+         "quote": "fresh text", "platform": "PC", "review_url": "/user/u3/"},
+    ]
+
+    saved = service._save_new_comments(gid, "user", pid, reviews)
+
+    assert saved == 1
     with db.session() as session:
-        assert session.get(Research, research_id) is not None
+        rows = session.query(Comment).filter_by(game_id=gid, type="user").all()
+        assert sorted(row.quote for row in rows) == [
+            "already stored",
+            "fresh text",
+        ]
 
 
 def test_analyze_comments_empty_batch(service, db):

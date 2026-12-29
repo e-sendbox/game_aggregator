@@ -4,6 +4,7 @@ import json
 import re
 import sys
 from datetime import datetime
+from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -90,83 +91,267 @@ class ParserService:
         return dates
 
     @staticmethod
-    def parse_new_releases(html: str, base_url: str) -> list[ParsedGame]:
+    def _optional_text(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        return text or None
+
+    @staticmethod
+    def _optional_url(value: Any) -> str | None:
+        text = ParserService._optional_text(value)
+        if text is None:
+            return None
+        parsed = urlparse(text)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        return text
+
+    @staticmethod
+    def _parse_error(
+        reason: str,
+        *,
+        scope: str = "card",
+        index: int | None = None,
+        href: str | None = None,
+        slug: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"scope": scope, "reason": reason}
+        if index is not None:
+            payload["index"] = index
+        if href is not None:
+            payload["href"] = href
+        if slug is not None:
+            payload["slug"] = slug
+        if error is not None:
+            payload["error"] = error
+        return payload
+
+    @staticmethod
+    def parse_new_releases(
+        html: str,
+        base_url: str,
+        *,
+        parse_errors: list[dict[str, Any]] | None = None,
+    ) -> list[ParsedGame]:
         """Карусель New Releases с главной: slug/title/обложка из HTML, дата релиза из Nuxt payload."""
+        errors = parse_errors if parse_errors is not None else []
         soup = BeautifulSoup(html, "html.parser")
         carousel = soup.select_one('div[data-testid="new-game-release-carousel"]')
         if carousel is None:
+            errors.append(ParserService._parse_error("carousel_not_found", scope="page"))
             return []
         dates = ParserService._parse_new_release_dates(html)
         games: list[ParsedGame] = []
-        for card in carousel.select('div[data-testid="product-card"]'):
-            link = card.select_one('a[data-testid="product-card-content"]')
-            title_el = card.select_one('h3[data-testid="product-card-title"]')
-            if link is None or title_el is None:
-                continue
-            m = ParserService.SLUG_RE.match(link.get("href", ""))
-            if m is None:
-                continue
-            slug = m.group(1)
-            title = title_el.get("title") or title_el.get_text(strip=True)
-            if not title:
-                continue
-            img = card.select_one('div[data-testid="product-card-image-container"] img')
-            cover_url = img.get("src") if img else None
-            release_date = None
-            date_str = dates.get(slug)
-            if date_str:
-                try:
-                    release_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-                except ValueError:
-                    release_date = None
-            games.append(
-                ParsedGame(
-                    slug=slug,
-                    title=title,
-                    url=urljoin(base_url, f"/game/{slug}/"),
-                    release_date_list=release_date,
-                    cover_url=cover_url,
+        for index, card in enumerate(carousel.select('div[data-testid="product-card"]')):
+            href: str | None = None
+            slug: str | None = None
+            try:
+                link = card.select_one('a[data-testid="product-card-content"]')
+                href = link.get("href", "") if link is not None else None
+                title_el = card.select_one('h3[data-testid="product-card-title"]')
+                if link is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "missing_link",
+                            index=index,
+                            href=href,
+                        )
+                    )
+                    continue
+                if title_el is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "missing_title",
+                            index=index,
+                            href=href,
+                        )
+                    )
+                    continue
+                m = ParserService.SLUG_RE.match(href or "")
+                if m is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "invalid_slug",
+                            index=index,
+                            href=href,
+                        )
+                    )
+                    continue
+                slug = m.group(1)
+                title = (title_el.get("title") or title_el.get_text(strip=True) or "").strip()
+                if not title:
+                    errors.append(
+                        ParserService._parse_error(
+                            "empty_title",
+                            index=index,
+                            href=href,
+                            slug=slug,
+                        )
+                    )
+                    continue
+                img = card.select_one('div[data-testid="product-card-image-container"] img')
+                cover_url = (
+                    ParserService._optional_url(img.get("src")) if img else None
                 )
-            )
+                release_date = None
+                date_str = dates.get(slug)
+                if not date_str:
+                    errors.append(
+                        ParserService._parse_error(
+                            "missing_release_date",
+                            index=index,
+                            href=href,
+                            slug=slug,
+                        )
+                    )
+                else:
+                    try:
+                        release_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+                    except ValueError:
+                        release_date = None
+                        errors.append(
+                            ParserService._parse_error(
+                                "invalid_release_date",
+                                index=index,
+                                href=href,
+                                slug=slug,
+                            )
+                        )
+                games.append(
+                    ParsedGame(
+                        slug=slug,
+                        title=title,
+                        url=urljoin(base_url, f"/game/{slug}/"),
+                        release_date_list=release_date,
+                        cover_url=cover_url,
+                    )
+                )
+            except Exception as exc:
+                errors.append(
+                    ParserService._parse_error(
+                        "unexpected_error",
+                        index=index,
+                        href=href,
+                        slug=slug,
+                        error=str(exc),
+                    )
+                )
         return games
 
     @staticmethod
-    def parse_listing(html: str, base_url: str) -> list[ParsedGame]:
+    def parse_listing(
+        html: str,
+        base_url: str,
+        *,
+        parse_errors: list[dict[str, Any]] | None = None,
+    ) -> list[ParsedGame]:
+        errors = parse_errors if parse_errors is not None else []
         soup = BeautifulSoup(html, "html.parser")
+        cards = soup.select(
+            'div[data-testid="filter-results"] a[href^="/game/"]'
+        )
+        if not cards:
+            cards = soup.select('a[href^="/game/"]:has([data-title])')
+        if not cards:
+            errors.append(ParserService._parse_error("cards_not_found", scope="page"))
+            return []
         games: list[ParsedGame] = []
-        for card in soup.select('a[href^="/game/"]'):
-            title_el = card.select_one("[data-title]")
-            if title_el is None:
-                continue
-            href = card.get("href", "")
-            m = ParserService.SLUG_RE.match(href)
-            if m is None:
-                continue
-            slug = m.group(1)
-            title = title_el.get("data-title")
-            if not title:
-                title_el = card.select_one("h3 span")
-                title = title_el.get_text(strip=True) if title_el else None
-            date_el = card.select_one('div[class*="uppercase"] span')
-            release_date = None
-            if date_el:
-                release_date = ParserService._parse_date(date_el.get_text(strip=True))
-            cover_el = card.select_one("img")
-            cover_url = cover_el.get("src") if cover_el else None
-            desc_el = card.select_one('div[class*="line-clamp-2"] span')
-            description = desc_el.get_text(strip=True) if desc_el else None
-            if not title:
-                continue
-            games.append(
-                ParsedGame(
-                    slug=slug,
-                    title=title,
-                    url=urljoin(base_url, f"/game/{slug}/"),
-                    release_date_list=release_date,
-                    cover_url=cover_url,
-                    description=description or None,
+        for index, card in enumerate(cards):
+            href: str | None = None
+            slug: str | None = None
+            try:
+                href = card.get("href", "")
+                title_el = card.select_one("[data-title]")
+                if title_el is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "missing_title",
+                            index=index,
+                            href=href,
+                        )
+                    )
+                    continue
+                m = ParserService.SLUG_RE.match(href or "")
+                if m is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "invalid_slug",
+                            index=index,
+                            href=href,
+                        )
+                    )
+                    continue
+                slug = m.group(1)
+                title = title_el.get("data-title")
+                if not title:
+                    title_el = card.select_one("h3 span")
+                    title = title_el.get_text(strip=True) if title_el else None
+                title = (title or "").strip()
+                if not title:
+                    errors.append(
+                        ParserService._parse_error(
+                            "empty_title",
+                            index=index,
+                            href=href,
+                            slug=slug,
+                        )
+                    )
+                    continue
+                date_el = card.select_one('div[class*="uppercase"] span')
+                date_text = date_el.get_text(strip=True) if date_el else ""
+                if not date_text:
+                    errors.append(
+                        ParserService._parse_error(
+                            "missing_release_date",
+                            index=index,
+                            href=href,
+                            slug=slug,
+                        )
+                    )
+                    continue
+                release_date = ParserService._parse_date(date_text)
+                if release_date is None:
+                    errors.append(
+                        ParserService._parse_error(
+                            "invalid_release_date",
+                            index=index,
+                            href=href,
+                            slug=slug,
+                        )
+                    )
+                    continue
+                cover_el = card.select_one("img")
+                cover_url = (
+                    ParserService._optional_url(cover_el.get("src"))
+                    if cover_el
+                    else None
                 )
-            )
+                desc_el = card.select_one('div[class*="line-clamp-2"] span')
+                description = ParserService._optional_text(
+                    desc_el.get_text(strip=True) if desc_el else None
+                )
+                games.append(
+                    ParsedGame(
+                        slug=slug,
+                        title=title,
+                        url=urljoin(base_url, f"/game/{slug}/"),
+                        release_date_list=release_date,
+                        cover_url=cover_url,
+                        description=description,
+                    )
+                )
+            except Exception as exc:
+                errors.append(
+                    ParserService._parse_error(
+                        "unexpected_error",
+                        index=index,
+                        href=href,
+                        slug=slug,
+                        error=str(exc),
+                    )
+                )
         return games
 
     @staticmethod

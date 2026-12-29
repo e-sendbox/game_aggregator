@@ -2,7 +2,7 @@
 
 Статус: решения согласованы, этап 1 реализован (2026-12-15).
 
-Документ уточняет практическую реализацию этапов 2–3 из `plan/DevPlan2.md` с учётом обсуждения:
+Документ уточняет практическую реализацию этапов 2–3 из `plan/02_DevPlan2.md` с учётом обсуждения:
 как встроить Kafka в текущее приложение, не ломая пайплайн и существующий веб-интерфейс.
 
 Область: приложение `src/`, веб-слой `web/`, инфраструктура Redpanda (`init-auth.sh`, `docker-compose.yml`),
@@ -29,7 +29,7 @@
   в `SiteResearcher`: события нужны на старте/финише прогона, этапах, играх, комментариях, анализе,
   летсплеях и ошибках. Точки публикации расставляются по этапам процесса в
   `src/processors/site_researcher.py` и в `src/services/researcher_service.py` (включая циклы игр,
-  комментариев, анализа и летсплеев). Реализуем **полный типизированный каталог** из `DevPlan2.md`,
+  комментариев, анализа и летсплеев). Реализуем **полный типизированный каталог** из `02_DevPlan2.md`,
   а не только общий activity-лог.
 - **Live-лог в вебе идёт через отдельный SSE `/api/activity/stream`.** `ConsumerService` складывает
   события в кольцевой буфер, `EventBroadcaster` раздаёт их в браузер. `activity.log` и флаг
@@ -106,7 +106,7 @@ KafkaClient / KafkaStatus
 
 ### 3.2. `src/services/events_service.py` — конверт и каталог
 
-- `EventsService` / `EventEnvelope` по контракту `DevPlan2.md`:
+- `EventsService` / `EventEnvelope` по контракту `02_DevPlan2.md`:
   `schema_version=1`, `event_id` (UUID4), `occurred_at` UTC ISO, `producer="metacritic-research"`,
   `run_id`, опциональный `research_id`, `event_type`, `stage`, `level`, `status`, `message`,
   `entity`, `metrics`, `error`, `data`.
@@ -115,7 +115,7 @@ KafkaClient / KafkaStatus
   `telemetry.runs`, `telemetry.game_cards`, `telemetry.comments`,
   `telemetry.analyses`, `telemetry.letsplays`, `telemetry.errors`.
 - Хелперы сборки событий для процессора/сервисов, чтобы не собирать словари вручную по коду.
-- Каталог событий — полный, по разделу 3.7 и `DevPlan2.md`; реализуем все типы сразу.
+- Каталог событий — полный, по разделу 3.7 и `02_DevPlan2.md`; реализуем все типы сразу.
 
 ### 3.3. `src/services/publisher_service.py` — публикация
 
@@ -183,7 +183,7 @@ KafkaClient / KafkaStatus
 
 ### 3.7. Полный каталог событий и точки публикации
 
-Каталог соответствует `DevPlan2.md`. Публикуем только при `broker.enabled=true` (и доступном брокере);
+Каталог соответствует `02_DevPlan2.md`. Публикуем только при `broker.enabled=true` (и доступном брокере);
 при ошибке публикации пайплайн продолжает работу.
 
 **`telemetry.runs`** (ключ `run_id`):
@@ -343,11 +343,11 @@ game_aggregator/
 │       ├── games_list.html
 │       └── settings.html
 ├── plan/
-│   ├── DevPlan.md
-│   ├── DevPlan2.md
-│   ├── DevPlan3.md
-│   ├── kafka_test.md
-│   └── kafka_test_request.md
+│   ├── 01_DevPlan.md
+│   ├── 02_DevPlan2.md
+│   ├── 05_DevPlan3.md
+│   ├── 03_kafka_test.md
+│   └── 04_kafka_test_request.md
 └── tests/
     ├── __init__.py
     ├── unit/
@@ -440,11 +440,11 @@ game_aggregator/
 │       ├── games_list.html
 │       └── settings.html               # [CHANGE] баннер/индикатор статуса телеметрии
 ├── plan/
-│   ├── DevPlan.md
-│   ├── DevPlan2.md
-│   ├── DevPlan3.md                     # [NEW] этот документ
-│   ├── kafka_test.md
-│   └── kafka_test_request.md
+│   ├── 01_DevPlan.md
+│   ├── 02_DevPlan2.md
+│   ├── 05_DevPlan3.md                     # [NEW] этот документ
+│   ├── 03_kafka_test.md
+│   └── 04_kafka_test_request.md
 └── tests/
     ├── __init__.py
     ├── unit/
@@ -575,7 +575,7 @@ ConsumerService → SSE → браузер` и корректное поведе
 ## 7. Зафиксированные решения
 
 1. Используем старые общие креды `REDPANDA_ADMIN_*` для тестов и приложения; новых пользователей/ACL нет.
-2. Каталог событий — полный, по `DevPlan2.md`; MVP только с activity-событиями не делаем.
+2. Каталог событий — полный, по `02_DevPlan2.md`; MVP только с activity-событиями не делаем.
 3. `activity.log`/`activity_to_file` deprecated и не используется: файл не пишется, вместо лога при
    выключенном/недоступном брокере в вебе плашка отключения.
 4. SSE live-лога — отдельный `/api/activity/stream`.

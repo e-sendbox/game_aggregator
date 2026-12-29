@@ -15,7 +15,9 @@ class MetacriticClient:
         self.base_url = f"{parts.scheme}://{parts.netloc}"
         self.timeout = config["http"]["timeout"]
         self.pause = config["http"]["pause_between_requests"]
-        self.retries = config["http"]["retries"]
+        self.request_attempts = max(
+            1, int(config["http"]["request_attempts"])
+        )
         self.user_agent = config["http"]["user_agent"]
         self.logger = logger
 
@@ -31,13 +33,17 @@ class MetacriticClient:
             "Accept-Language": "en-US,en;q=0.9",
         }
         last_error: Exception | None = None
-        for attempt in range(1, self.retries + 1):
+        for attempt in range(1, self.request_attempts + 1):
             try:
                 resp = requests.get(url, headers=headers, timeout=self.timeout)
                 resp.raise_for_status()
                 return resp.text
             except requests.RequestException as exc:
                 last_error = exc
-                self.logger.error(f"GET {url} attempt {attempt}/{self.retries}: {exc}")
+                self.logger.error(
+                    f"GET {url} attempt {attempt}/{self.request_attempts}: {exc}"
+                )
                 time.sleep(self.pause * attempt)
-        raise RuntimeError(f"GET {url} failed after {self.retries} attempts: {last_error}")
+        raise RuntimeError(
+            f"GET {url} failed after {self.request_attempts} attempts: {last_error}"
+        )

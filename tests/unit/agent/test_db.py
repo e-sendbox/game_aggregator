@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta, timezone
 
+from sqlalchemy import text
+
+from src.db import Database
 from src.models import Comment, Game, GameParam, Platform, PlatformRelation, Research
 
 
@@ -156,3 +159,29 @@ def test_get_platform_ids_by_names(db):
     with db.session() as session:
         ids = db.get_platform_ids_by_names(session, ["PC", "Xbox"])
     assert ids == {"PC": 1}
+
+
+def test_sqlite_file_uses_wal_and_busy_timeout(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'wal.db'}")
+    try:
+        database.init_schema()
+        with database.session() as session:
+            mode = session.execute(text("PRAGMA journal_mode")).scalar()
+            busy_timeout = session.execute(text("PRAGMA busy_timeout")).scalar()
+        assert str(mode).lower() == "wal"
+        assert busy_timeout == 30000
+    finally:
+        database.engine.dispose()
+
+
+def test_sqlite_memory_uses_busy_timeout_without_wal(tmp_path):
+    database = Database("sqlite://")
+    try:
+        database.init_schema()
+        with database.session() as session:
+            busy_timeout = session.execute(text("PRAGMA busy_timeout")).scalar()
+            mode = session.execute(text("PRAGMA journal_mode")).scalar()
+        assert busy_timeout == 30000
+        assert str(mode).lower() == "memory"
+    finally:
+        database.engine.dispose()

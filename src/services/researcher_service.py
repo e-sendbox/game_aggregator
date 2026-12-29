@@ -7,7 +7,9 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from typing import Any, Iterator
 
 from sqlalchemy.orm import Session
 
@@ -16,8 +18,29 @@ from src.models import Analysis, Comment, Game, GameParam, Letsplay, Platform, P
 from src.services.parser_service import ParsedGame, ParserService
 
 
+@dataclass
+class CollectPage:
+    source: str
+    page: int
+    games: list[ParsedGame]
+    error: str | None = None
+    fatal: bool = False
+    parse_errors: list[dict[str, Any]] = field(default_factory=list)
+
+
 class ResearcherService:
-    def __init__(self, config: dict, db: Database, mc, rl, pw, llm, ytdlp) -> None:
+    def __init__(
+        self,
+        config: dict,
+        db: Database,
+        mc,
+        rl,
+        pw,
+        llm,
+        ytdlp,
+        *,
+        redis_client: Any | None = None,
+    ) -> None:
         self.config = config
         self.db = db
         self.mc = mc
@@ -25,6 +48,7 @@ class ResearcherService:
         self.pw = pw
         self.llm = llm
         self.ytdlp = ytdlp
+        self.redis = redis_client
         self.parser = ParserService()
         self.last_page = 0
         self._write_lock = threading.Lock()
@@ -50,33 +74,72 @@ class ResearcherService:
             "retryable": False,
         }
 
-    def collect_today(self, today: date, days_back: int = 1) -> list[ParsedGame]:
+    @staticmethod
+    def _utc_now() -> str:
+        return (
+            datetime.now(timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+
+    @staticmethod
+    def _game_payload(game: ParsedGame) -> dict[str, Any]:
+        release_date = game.release_date_list
+        return {
+            "slug": game.slug,
+            "title": game.title,
+            "url": game.url,
+            "release_date_list": (
+                release_date.isoformat() if release_date is not None else None
+            ),
+            "cover_url": game.cover_url,
+            "description": game.description,
+        }
+
+    def iter_collect_pages(
+        self,
+        today: date,
+        days_back: int = 1,
+    ) -> Iterator[CollectPage]:
+        """Постраничный обход Metacritic без накопления всего пула в памяти."""
         list_url = self.config["research"]["list_url"]
         max_pages = self.config["research"]["max_pages"]
         window_start = today - timedelta(days=days_back - 1)
         base_url = self.mc.base_url
         home_url = f"{base_url}/game/"
-        all_games: list[ParsedGame] = []
+
+        self._emit(
+            "stage.progress",
+            stage="collect",
+            message="Начался обход New Release Games",
+            data={"source": "carousel"},
+        )
+        carousel_errors: list[dict[str, Any]] = []
         try:
-            self._emit(
-                "stage.progress",
-                stage="collect",
-                message="Начался обход New Release Games",
-                data={"source": "carousel"},
-            )
             home_html = self.mc.get_slow(home_url)
-            carousel = self.parser.parse_new_releases(home_html, base_url)
-            all_games.extend(carousel)
-            self.rl.info(f"new releases carousel: found={len(carousel)}")
-            self._emit(
-                "stage.progress",
-                stage="collect",
-                message=f"New Release Games: найдено {len(carousel)}",
-                data={"source": "carousel"},
-                metrics={"found": len(carousel)},
+            carousel = self.parser.parse_new_releases(
+                home_html,
+                base_url,
+                parse_errors=carousel_errors,
             )
         except Exception as exc:
             self.rl.error(f"collect new releases carousel failed: {exc}")
+            yield CollectPage(
+                source="carousel",
+                page=0,
+                games=[],
+                error=str(exc),
+                parse_errors=carousel_errors,
+            )
+        else:
+            self.rl.info(f"new releases carousel: found={len(carousel)}")
+            yield CollectPage(
+                source="carousel",
+                page=0,
+                games=carousel,
+                parse_errors=carousel_errors,
+            )
+
         window_label = self._window_label(days_back)
         self._emit(
             "stage.progress",
@@ -87,33 +150,192 @@ class ResearcherService:
         page = 1
         while page <= max_pages:
             url = list_url if page == 1 else f"{list_url}?page={page}"
-            html = self.mc.get_slow(url)
-            games = self.parser.parse_listing(html, base_url)
-            window_games = [g for g in games if window_start <= g.release_date_list <= today]
-            self.rl.info(f"page={page} url={url} found_in_window={len(window_games)}")
-            all_games.extend(window_games)
-            self.last_page = page
-            self._emit(
-                "stage.progress",
-                stage="collect",
-                message=f"Обход листинга: страница {page}, найдено {len(window_games)}",
-                data={"page": page, "url": url, "source": "listing"},
-                metrics={"found_in_window": len(window_games), "total": len(all_games)},
+            parse_errors: list[dict[str, Any]] = []
+            try:
+                html = self.mc.get_slow(url)
+                games = self.parser.parse_listing(
+                    html,
+                    base_url,
+                    parse_errors=parse_errors,
+                )
+                window_games = [
+                    g
+                    for g in games
+                    if g.release_date_list is not None
+                    and window_start <= g.release_date_list <= today
+                ]
+            except Exception as exc:
+                message = f"collect listing page={page} failed: {exc}"
+                self.rl.error(message)
+                raise RuntimeError(
+                    f"collect failed at page {page}: {exc}"
+                ) from exc
+            if any(
+                item.get("scope") == "page"
+                and item.get("reason") == "cards_not_found"
+                for item in parse_errors
+            ):
+                message = f"collect listing page={page}: cards_not_found"
+                self.rl.error(message)
+                yield CollectPage(
+                    source="listing",
+                    page=page,
+                    games=[],
+                    error="cards_not_found",
+                    fatal=True,
+                    parse_errors=parse_errors,
+                )
+                return
+            self.rl.info(
+                f"page={page} url={url} found_in_window={len(window_games)}"
+            )
+            yield CollectPage(
+                source="listing",
+                page=page,
+                games=window_games,
+                parse_errors=parse_errors,
             )
             if not window_games:
                 break
             page += 1
-        return all_games
+
+    def collect_to_redis(
+        self,
+        run_id: str,
+        today: date,
+        days_back: int = 1,
+    ) -> dict[str, Any]:
+        if self.redis is None:
+            raise RuntimeError("redis client is not configured")
+        pages_sent = 0
+        total_found = 0
+        parse_errors_total = 0
+        last_page = 0
+        for page in self.iter_collect_pages(today, days_back):
+            collected_at = self._utc_now()
+            page_parse_errors = list(page.parse_errors)
+            parse_errors_total += len(page_parse_errors)
+            payload = [self._game_payload(game) for game in page.games]
+            if page.fatal:
+                error = page.error or "collect failed"
+                self.redis.publish_page(
+                    run_id=run_id,
+                    source=page.source,
+                    page=page.page,
+                    games=[],
+                    collected_at=collected_at,
+                    error=error,
+                    parse_errors=page_parse_errors,
+                )
+                raise RuntimeError(
+                    f"collect failed at page {page.page}: {error}"
+                )
+            self.redis.publish_page(
+                run_id=run_id,
+                source=page.source,
+                page=page.page,
+                games=payload,
+                collected_at=collected_at,
+                error=page.error,
+                parse_errors=page_parse_errors,
+            )
+            pages_sent += 1
+            total_found += len(payload)
+            if page.source == "listing":
+                last_page = page.page
+            if page.source == "carousel":
+                self._emit(
+                    "stage.progress",
+                    stage="collect",
+                    message=f"New Release Games: найдено {len(payload)}",
+                    data={"source": "carousel", "page": page.page},
+                    metrics={
+                        "found": len(payload),
+                        "parse_errors": len(page_parse_errors),
+                    },
+                )
+            else:
+                self._emit(
+                    "stage.progress",
+                    stage="collect",
+                    message=(
+                        f"Обход листинга: страница {page.page}, "
+                        f"найдено {len(payload)}"
+                    ),
+                    data={"source": "listing", "page": page.page},
+                    metrics={
+                        "found_in_window": len(payload),
+                        "total": total_found,
+                        "parse_errors": len(page_parse_errors),
+                    },
+                )
+            if page.error is not None:
+                self.rl.error(
+                    f"collect page source={page.source} "
+                    f"page={page.page} error={page.error}"
+                )
+            if page_parse_errors:
+                reasons = ", ".join(
+                    sorted(
+                        {
+                            str(item.get("reason", "?"))
+                            for item in page_parse_errors
+                        }
+                    )
+                )
+                self.rl.error(
+                    f"collect parse errors source={page.source} "
+                    f"page={page.page} count={len(page_parse_errors)} "
+                    f"reasons={reasons}"
+                )
+            for game in payload:
+                self._emit(
+                    "game.discovered",
+                    stage="collect",
+                    message=f"найдена игра {game['title']}",
+                    entity={
+                        "game_slug": game["slug"],
+                        "game_title": game["title"],
+                    },
+                )
+        self.last_page = last_page
+        return {
+            "run_id": run_id,
+            "pages": pages_sent,
+            "total_found": total_found,
+            "parse_errors_total": parse_errors_total,
+            "last_page": last_page,
+        }
+
+    def load_games_for_enrichment(self, game_ids: list[int]) -> list[ParsedGame]:
+        if not game_ids:
+            return []
+        with self.db.session() as session:
+            rows = session.query(Game).filter(Game.id.in_(game_ids)).all()
+        by_id = {int(row.id): row for row in rows}
+        missing = [game_id for game_id in game_ids if game_id not in by_id]
+        if missing:
+            raise RuntimeError(
+                f"games not found for enrichment: {missing}"
+            )
+        result: list[ParsedGame] = []
+        for game_id in game_ids:
+            row = by_id[game_id]
+            game = ParsedGame(
+                slug=row.slug,
+                title=row.title,
+                url=row.url,
+                release_date_list=None,
+                cover_url=row.cover_url,
+                description=row.description,
+            )
+            game.db_id = int(row.id)
+            result.append(game)
+        return result
 
     def _window_label(self, days_back: int) -> str:
         """Человекочитаемая подпись окна выборки: 1 = за сегодня, 2 = со вчера, 3 = с позавчера."""
         return {1: "за сегодня", 2: "со вчера", 3: "с позавчера"}.get(days_back, "за окно")
-
-    def split_new_in_db(self, session: Session, games: list[ParsedGame]) -> tuple[list[ParsedGame], list[ParsedGame]]:
-        ids_by_slug = self.db.get_game_ids_by_slugs(session, [g.slug for g in games])
-        new = [g for g in games if g.slug not in ids_by_slug]
-        existing = [g for g in games if g.slug in ids_by_slug]
-        return new, existing
 
     def enrich_game_cards(self, games: list[ParsedGame], research_id: int,
                           activity_template: str | None = None) -> dict[int, list[str]]:
@@ -175,19 +397,6 @@ class ResearcherService:
                 )
             time.sleep(pause)
         return platforms_by_game
-
-    def save_research(self, session: Session, day_ids: list[int], new_in_db_ids: list[int], new_in_research_ids: list[int], started_at: datetime) -> int:
-        research = Research(
-            started_at=started_at,
-            day_game_ids=json.dumps(day_ids),
-            new_in_db_ids=json.dumps(new_in_db_ids),
-            new_in_research_ids=json.dumps(new_in_research_ids),
-        )
-        session.add(research)
-        session.flush()
-        research_id = research.id
-        session.commit()
-        return research_id
 
     def fill_game_params(self, game_ids: list[int], research_id: int,
                          activity_template: str | None = None) -> dict[int, list[str]]:
@@ -297,29 +506,6 @@ class ResearcherService:
         ids = self.db.get_game_ids_by_slugs(session, slugs)
         related_ids = [ids[slug] for slug in slugs if slug in ids]
         return json.dumps(related_ids) if related_ids else None
-
-    def insert_games(self, session: Session, new_games: list[ParsedGame]) -> None:
-        for g in new_games:
-            session.add(
-                Game(
-                    slug=g.slug,
-                    title=g.title,
-                    url=g.url,
-                    first_seen_at=datetime.now(timezone.utc),
-                    cover_url=g.cover_url,
-                    description=g.description,
-                )
-            )
-        session.commit()
-
-    def collect_ids(self, session: Session, games: list[ParsedGame], new_in_db: list[ParsedGame], existing: list[ParsedGame]) -> tuple[list[int], list[int]]:
-        new_slugs = [g.slug for g in new_in_db]
-        all_ids = self.db.get_game_ids_by_slugs(session, [g.slug for g in games])
-        new_in_db_ids = [all_ids[s] for s in new_slugs]
-        day_ids = [all_ids[g.slug] for g in games]
-        for g in games:
-            g.db_id = all_ids[g.slug]
-        return day_ids, new_in_db_ids
 
     def collect_comments(self, game_ids: list[int], research_id: int) -> int:
         with self.db.session() as session:
@@ -496,9 +682,11 @@ class ResearcherService:
         with self.db.session() as session:
             hashes = [hashlib.md5(r["quote"].encode("utf-8")).hexdigest() for r in reviews]
             existing = self.db.get_existing_quote_hashes(session, game_id, review_type, hashes)
+            seen = set(existing)
             for review, quote_hash in zip(reviews, hashes):
-                if quote_hash in existing:
+                if quote_hash in seen:
                     continue
+                seen.add(quote_hash)
                 parsed_date = None
                 if review["date"]:
                     try:

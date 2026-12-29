@@ -11,10 +11,17 @@ research:
 db:
   url: sqlite:///data/metacritic.db
 
+redis:
+  url: redis://localhost:6379/0
+  stream: research:collect
+  socket_timeout_seconds: 5.0
+  page_write_attempts: 3   # всего попыток записи page-записи в Redis: 1 первая + 2 повтора
+  run_initial_ttl_seconds: 60.0   # стартовый TTL блокировки research:run (до первого renew); рабочий TTL 30 с, heartbeat раз в 15 с
+
 http:
   timeout: 30
   pause_between_requests: 1.5   # пауза между запросами к Metacritic (сек)
-  retries: 3
+  request_attempts: 3   # всего попыток HTTP-запроса к Metacritic: 1 первая + 2 повтора
   user_agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
     like Gecko) Chrome/126.0 Safari/537.36
 
@@ -86,7 +93,6 @@ logging:
   dir: logs
   access_file: access.log
   error_file: error.log
-  # activity_file/activity.log deprecated: activity идёт только через Kafka/SSE
 
 schedule:
   enabled: true

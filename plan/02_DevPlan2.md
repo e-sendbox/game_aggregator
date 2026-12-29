@@ -511,7 +511,7 @@ telemetry.runs        run.finished                run_id=R2, metrics.ok=1, error
 | `tests/agent/test_telemetry_events.py` | 2 | конверт/сериализация |
 | `tests/agent/test_telemetry_publisher.py` | 2 | fake/Noop, роутинг, dropped |
 | `tests/agent/test_telemetry_consumer.py` | 2–3 | дедуп, consumer error |
-| `plan/DevPlan2.md` | — | этот документ |
+| `plan/02_DevPlan2.md` | — | этот документ |
 
 ---
 

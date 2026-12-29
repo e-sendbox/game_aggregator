@@ -6,7 +6,7 @@
 
 **Краткое описание:** сервис мониторинга новых релизов игр на Metacritic. Автоматически собирает свежие публикации (карусель New Releases + листинг), обогащает карточки игр (скоры, платформы, даты релиза, видео), собирает отзывы критиков и игроков, анализирует их через LLM (OpenCode Zen Go), ищет и резюмирует летсплеи на YouTube. Управление — через веб-интерфейс в стиле Metacritic, запуск процессов — по расписанию или вручную.
 
-Wibe-code проект: [листинг разработки](https://github.com/e-sendbox/game_aggregator/blob/main/plan/DevPlan.md)
+Wibe-code проект: [листинг разработки](https://github.com/e-sendbox/game_aggregator/blob/main/plan/01_DevPlan.md)
 
 ### Ключевые функциональности
 - **Сбор новых релизов:** карусель New Releases с главной + листинг `/browse/game/all/all/all-time/new/`, окно выборки настраивается (1–3 дня).
@@ -15,8 +15,8 @@ Wibe-code проект: [листинг разработки](https://github.com
 - **LLM-анализ отзывов:** суммаризация по батчам (игра × тип × платформа) с выжимкой «что хорошо / что плохо / особенности».
 - **Летсплеи:** интеллектуальный поиск роликов на YouTube (LLM + yt-dlp), проверка свежести и соответствия игре, скачивание авто-субтитров, LLM-резюме игрового опыта.
 - **Статусы ресерчей:** фиксация недообработанных игр (`unsuccess_ids`), их повторная обработка в следующих ресерчах.
-- **Веб-морда:** список игр с фильтрами/сортировкой/пагинацией, карточка игры, страница настроек с проверкой соединения LLM/эмбеддингов, колокольчики-уведомления о ресерчах, мониторинг в реальном времени (SSE).
-- **Расписание:** автоматический запуск ресерча игр по cron-строке (раз в час), пропуск при занятости процессов.
+- **Веб-морда:** список игр с фильтрами/сортировкой/пагинацией, карточка игры, страница настроек с проверкой соединения LLM/эмбеддингов, колокольчики-уведомления о ресерчах, блокировка кнопок запуска по активной записи Redis и live-лог активности через SSE.
+- **Расписание:** автоматический запуск ресерча игр по cron-строке (раз в час), пропуск при активной записи запуска в Redis.
 
 
 ---
@@ -45,7 +45,7 @@ cp .env.example .env
 # 5. Накатить схему базы данных (идемпотентно — безопасно вызывать повторно)
 python setup_db.py
 
-# 6. (Опционально) Поднять локальный Redpanda для телеметрии.
+# 6. Поднять локальные сервисы: Redis (буфер сбора, AOF) и Redpanda (телеметрия).
 #    Приложение отправляет телеметрию и live-лог в Kafka при broker.enabled: true
 #    в config.yaml (по умолчанию false). Подробности — infra/brocker/README.md.
 docker compose up -d --build
@@ -79,32 +79,75 @@ SASL/SCRAM с общими кредами `REDPANDA_ADMIN_USER` / `REDPANDA_ADMI
 
 Если брокер выключен (`broker.enabled: false`) или недоступен, пайплайн продолжает работать,
 а вместо содержимого activity-лога показывается плашка «Брокер выключен — телеметрия недоступна» /
-«Брокер недоступен — телеметрия недоступна». `activity.log` и `activity_to_file` deprecated и не
-используются; `access.log` и `error.log` остаются техническими логами.
+«Брокер недоступен — телеметрия недоступна». `access.log` и `error.log` остаются техническими логами.
+
+### Redis-буфер сбора
+
+Сбор игр (`research_new_game`) пишет в Redis Stream `research:collect` только `page`-записи:
+карусель и страницы листинга. Маркеры завершения/ошибки и state hash не ведутся — итог шага
+возвращается пайплайну напрямую. Redis поднимается в `docker-compose.yml` с AOF
+(`appendonly yes`, `appendfsync everysec`), томом `redis-data` и портом `127.0.0.1:6379`.
+Параметры подключения — `config.yaml` → `redis` (см. `config.example.yaml`);
+`redis.page_write_attempts` задаёт общее число попыток записи одной `page`-записи (1 первая + 2 повтора).
+
+После успешного сбора пайплайн синхронно вызывает воркер (`CollectWorkerService`). Воркер не
+слушает Redis в фоне: он читает все накопленные `page`-записи (включая хвосты прошлых сбоев и
+kill), дедуплицирует игры по `slug`, делает UPSERT новых записей в `games`
+(`ON CONFLICT(slug) DO NOTHING`), сохраняет `Research` и служебную запись `collect_runs`,
+возвращает `research_id` и счётчики. Ошибки парсинга страниц/карточек сохраняются в
+`collect_errors` в той же транзакции, что и `Research`. Записи удаляются из Redis только после
+успешной регистрации; при ошибке регистрации они остаются для следующего ресерча.
+Для новых таблиц после обновления нужно прогнать `python setup_db.py`.
+После регистрации `Research` цепочка продолжает работу: для новых игр выполняются
+enrich → сбор комментариев → LLM-анализ, затем `research_upd_game` обрабатывает
+существующие игры и финализирует `Research`.
+Проверка:
+
+```bash
+docker compose exec redis redis-cli CONFIG GET appendonly
+docker compose exec redis redis-cli XLEN research:collect
+```
+
+### Запуск ресерча отдельным процессом
+
+Веб-приложение запускает ресерч одноразовым процессом `python -m research_worker` (`research_worker.py`
+в корне проекта) через `subprocess.Popen`; воркер создаёт `SiteResearcher`, выполняет шаги и завершается.
+Перед запуском в Redis занимается ключ `research:run` (`SET ... NX EX 60`, стартовый TTL
+`redis.run_initial_ttl_seconds`) со значением `{"pid", "type", "expires_at"}`, где `type` —
+`research` или `letsplay`; `reset` передаётся флагом `--reset` процессу `research`. Активной
+считается запись с `expires_at` больше текущего времени. Воркер продлевает свою запись
+daemon-потоком heartbeat раз в 15 секунд: первый `renew` выполняется сразу при старте и переводит
+запись на рабочий TTL 30 секунд (`expires_at = now + 30`), при потере блокировки воркер
+останавливает ресерч с ошибкой, а в `finally` атомарно удаляет свою запись. Веб-интерфейс и API
+читают `/api/run/active` для блокировки кнопок и повторного запуска; при активной записи повторный
+запуск получает HTTP 409. `RunRegistry` находится в `src/services/run_registry.py`.
 
 ### Архитектура
 
 | Компонент | Технологии |
 |---|---|
 | Веб-приложение | FastAPI + Uvicorn, Jinja2 (шаблоны), vanilla JS + CSS (стиль Metacritic, тёмная тема) |
-| База данных | SQLite (SQLAlchemy 2.x), таблицы: `games`, `researches`, `game_param`, `platform`, `platform_relation`, `comments`, `analyses`, `letsplays`, `researches_letsplay` |
-| HTTP-клиент Metacritic | `requests` (UA, таймауты, ретраи, паузы) |
+| База данных | SQLite (SQLAlchemy 2.x), таблицы: `games`, `researches`, `collect_runs`, `collect_errors`, `game_param`, `platform`, `platform_relation`, `comments`, `analyses`, `letsplays`, `researches_letsplay` |
+| HTTP-клиент Metacritic | `requests` (UA, таймауты, `http.request_attempts`, паузы) |
 | Парсинг | BeautifulSoup (листинг, карточки, JSON-LD, Nuxt-пайлоад главной) |
 | Браузерный сбор отзывов | Playwright (headless Chromium), закрытие cookie-баннера, выбор платформ из dropdown |
 | LLM | OpenCode Zen Go (OpenAI-совместимый `/chat/completions`), промпты в `prompts/`, `LLMError`/`CommentError` маски ошибок |
 | Эмбеддинги | Jina AI (`/embeddings`, `jina-embeddings-v5-text-small`, 768) |
 | YouTube | yt-dlp (поиск, проверка роликов, авто-субтитры) |
 | Расписание | собственный крон-парсер (5 полей), фоновый поток в приложении |
-| Реал-тайм уведомления | Server-Sent Events (SSE): блокировка кнопок, бейджи колокольчиков, финальный refetch логов |
+| Живой лог активности | Server-Sent Events (SSE) `/api/activity/stream` из Kafka-консьюмера |
 | Брокер телеметрии | Redpanda в Docker Compose: 6 топиков, 2 партиции, RF=1; при `broker.enabled: true` приложение публикует `telemetry.*` и показывает live-лог через SSE; при выключенном/недоступном брокере в интерфейсе плашка отключения |
+| Redis-буфер сбора | Redis в Docker Compose с AOF: стрим `research:collect` с `page`-записями, синхронный воркер по вызову пайплайна |
+| Запуск ресерча | Ключ `research:run` в Redis (`pid`, `type`, `expires_at`), одноразовый процесс `research_worker.py` с heartbeat, блокировка кнопок по `expires_at` |
 
 ### Структура проекта
 
 ```
 Gtest/
 ├── main.py                  — точка входа: запуск веб-приложения (uvicorn)
+├── research_worker.py       — точка входа одноразового процесса ресерча с heartbeat
 ├── setup_db.py              — накатка схемы БД при установке (идемпотентно)
-├── docker-compose.yml       — Redpanda (custom image + post_start) + Console/Kafka CLI профили
+├── docker-compose.yml       — Redis (AOF) + Redpanda (custom image + post_start) + Console/Kafka CLI профили
 ├── config.yaml              — локальная конфигурация (игнорируется git)
 ├── config.example.yaml      — шаблон конфига для клонирующих репозиторий
 ├── .env.example             — шаблон SASL-паролей брокера
@@ -118,8 +161,8 @@ Gtest/
 │       ├── init-topics.sh   — создание топиков после старта брокера (post_start)
 │       └── README.md        — локальный Redpanda: запуск, порты, топики, сброс
 ├── plan/
-│   ├── DevPlan.md           — полный план разработки (шаги 0–18, критерии успеха)
-│   └── DevPlan2.md          — план телеметрии Redpanda (3 этапа)
+│   ├── 01_DevPlan.md           — полный план разработки (шаги 0–18, критерии успеха)
+│   └── 02_DevPlan2.md          — план телеметрии Redpanda (3 этапа)
 ├── prompts/
 │   ├── analyze_batch.txt    — промпт LLM-анализа отзывов
 │   ├── letsplay_search.txt  — промпт: сформировать поисковый запрос YouTube
@@ -127,29 +170,33 @@ Gtest/
 │   └── letsplay_summary.txt — промпт: резюме субтитров летсплея
 ├── src/
 │   ├── clients/             — внешние клиенты:
-│   │   ├── metacritic.py    —   HTTP-клиент Metacritic (паузы, ретраи)
+│   │   ├── metacritic.py    —   HTTP-клиент Metacritic (паузы, попытки)
 │   │   ├── llm_client.py    —   клиенты LLM (Zen Go) и эмбеддингов (Jina)
 │   │   ├── playwright_client.py — браузерный клиент (отзывы, dropdown)
 │   │   ├── ytdlp.py         —   обёртка над yt-dlp
+│   │   ├── redis.py         —   RedisStreamClient: публикация, чтение и удаление page-записей
 │   │   └── kafka.py         —   KafkaConfig/KafkaClient/KafkaStatus (SASL, health, retry)
 │   ├── processors/
 │   │   └── site_researcher.py — слой приложения: оркестрация шагов и run/stage-события
 │   ├── services/
+│   │   ├── collect/              — синхронный воркер сбора и регистрация пула в БД
 │   │   ├── researcher_service.py — примитивы сервисов + доменные события
 │   │   ├── parser_service.py     — парсеры Metacritic (листинг, карточка, скоры, отзывы, Nuxt)
 │   │   ├── events_service.py     — EventEnvelope, каталог событий, роутинг по топикам
 │   │   ├── publisher_service.py  — публикация событий в Kafka
+│   │   ├── run_registry.py       — RunRegistry: запись research:run в Redis (захват, PID, продление, удаление)
 │   │   └── consumer_service.py   — фоновый Kafka-консьюмер live-лога, dedup, буфер
 │   ├── utils/
-│   │   ├── logger.py        — access/error-логи и emit телеметрии; activity.log deprecated
+│   │   ├── logger.py        — access/error-логи и emit телеметрии
 │   │   └── scheduler.py      — cron-парсер и фоновый планировщик
 │   ├── db.py                 — методы доступа к БД
 │   └── models.py             — SQLAlchemy-модели
 ├── web/
-│   ├── app.py                — FastAPI: роуты, SSE статуса и /api/activity/stream, Kafka-консьюмер
+│   ├── app.py                — FastAPI: роуты, запуск research_worker, /api/run/active, /api/activity/stream, Kafka-консьюмер
+│   ├── context.py            — WebContext: лёгкие зависимости веба (БД, логи/телеметрия, URL Metacritic, LLM-клиенты)
 │   ├── templates/            — Jinja2: base, games_list, game_card, settings (статус телеметрии)
 │   └── static/               — CSS/JS/иконки (тёмная тема, форматирование LLM-текстов)
-└── logs/                     — access.log, error.log (создаются при запуске); activity.log deprecated
+└── logs/                     — access.log, error.log (создаются при запуске)
 ```
 
 ### Структура автотестов

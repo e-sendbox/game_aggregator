@@ -4,6 +4,7 @@ import pathlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import redis
 
 from src.db import Database
 from src.services.parser_service import ParserService
@@ -21,7 +22,18 @@ def config() -> dict:
             "max_pages": 10,
         },
         "db": {"url": "sqlite://"},
-        "http": {"timeout": 30, "pause_between_requests": 0, "retries": 1, "user_agent": "test"},
+        "redis": {
+            "url": "redis://localhost:6379/0",
+            "stream": "research:collect",
+            "socket_timeout_seconds": 5.0,
+            "page_write_attempts": 3,
+        },
+        "http": {
+            "timeout": 30,
+            "pause_between_requests": 0,
+            "request_attempts": 1,
+            "user_agent": "test",
+        },
         "comments": {"limit": 20},
         "analyze": {"limit": 100, "workers": 2, "prompt": "analyze_batch.txt"},
         "letsplay": {"search_limit": 5, "max_age_days": 30, "summary_min_len": 200, "timeout": 5},
@@ -215,6 +227,206 @@ class FakeYtDlp:
 def ytdlp() -> FakeYtDlp:
     """Заглушка yt-dlp."""
     return FakeYtDlp()
+
+
+class FakePipeline:
+    """Мини-эмуляция redis pipeline для WATCH/MULTI сценариев RunRegistry."""
+
+    def __init__(self, client: "FakeRedisClient") -> None:
+        self.client = client
+        self.watched: dict[str, int] = {}
+        self.commands: list[tuple] = []
+        self._buffering = False
+
+    def __enter__(self) -> "FakePipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.reset()
+        return False
+
+    def reset(self) -> None:
+        self.watched.clear()
+        self.commands.clear()
+        self._buffering = False
+
+    def close(self) -> None:
+        self.reset()
+
+    def watch(self, *keys: str) -> bool:
+        for key in keys:
+            self.watched[key] = self.client.versions.get(key, 0)
+        return True
+
+    def unwatch(self) -> bool:
+        self.watched.clear()
+        return True
+
+    def multi(self) -> "FakePipeline":
+        self._buffering = True
+        return self
+
+    def get(self, key: str):
+        if self._buffering:
+            self.commands.append(("get", key))
+            return self
+        return self.client.get(key)
+
+    def set(
+        self,
+        key: str,
+        value: str,
+        ex: float | None = None,
+        nx: bool = False,
+    ):
+        if self._buffering:
+            self.commands.append(("set", key, value, ex, nx))
+            return self
+        return self.client.set(key, value, ex=ex, nx=nx)
+
+    def delete(self, *keys: str):
+        if self._buffering:
+            self.commands.append(("delete", keys))
+            return self
+        return self.client.delete(*keys)
+
+    def execute(self) -> list:
+        if not self._buffering:
+            raise RuntimeError("pipeline is not in multi mode")
+        hook = self.client.before_pipeline_execute
+        if hook is not None:
+            hook()
+        for key, version in self.watched.items():
+            if self.client.versions.get(key, 0) != version:
+                self.reset()
+                raise redis.WatchError("watched key changed")
+        commands = list(self.commands)
+        self.reset()
+        results = []
+        for command in commands:
+            name = command[0]
+            if name == "get":
+                results.append(self.client.get(command[1]))
+            elif name == "set":
+                _, key, value, ex, nx = command
+                results.append(self.client.set(key, value, ex=ex, nx=nx))
+            elif name == "delete":
+                results.append(self.client.delete(*command[1]))
+        return results
+
+
+class FakeRedisClient:
+    """Низкоуровневая заглушка redis.Redis для unit-тестов потокового сбора."""
+
+    def __init__(self) -> None:
+        self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        self.ops: list[tuple[str, str]] = []
+        self.kv: dict[str, str] = {}
+        self.ttl: dict[str, float] = {}
+        self.versions: dict[str, int] = {}
+        self.xadd_attempts = 0
+        self.fail_xadd_before_write = 0
+        self.fail_xadd_after_write = 0
+        self.fail_set_before_write = 0
+        self.before_pipeline_execute = None
+        self._sequence = 0
+
+    def _bump_version(self, key: str) -> None:
+        self.versions[key] = self.versions.get(key, 0) + 1
+
+    def ping(self) -> bool:
+        return True
+
+    def pipeline(self, transaction: bool = True, **kwargs) -> FakePipeline:
+        return FakePipeline(self)
+
+    def get(self, key: str) -> str | None:
+        self.ops.append(("get", key))
+        return self.kv.get(key)
+
+    def set(
+        self,
+        key: str,
+        value: str,
+        ex: float | None = None,
+        nx: bool = False,
+    ) -> bool | None:
+        if self.fail_set_before_write > 0:
+            self.fail_set_before_write -= 1
+            raise ConnectionError("redis set unavailable")
+        if nx and key in self.kv:
+            return None
+        self.kv[key] = str(value)
+        self._bump_version(key)
+        if ex is None:
+            self.ttl.pop(key, None)
+        else:
+            self.ttl[key] = float(ex)
+        self.ops.append(("set", key))
+        return True
+
+    def delete(self, *keys: str) -> int:
+        deleted = 0
+        for key in keys:
+            if key in self.kv:
+                del self.kv[key]
+                self.ttl.pop(key, None)
+                deleted += 1
+            self._bump_version(key)
+            self.ops.append(("delete", key))
+        return deleted
+
+    def expire(self, key: str, seconds: float) -> bool:
+        self.ops.append(("expire", key))
+        if key not in self.kv:
+            return False
+        self.ttl[key] = float(seconds)
+        self._bump_version(key)
+        return True
+
+    def xadd(self, stream: str, fields: dict[str, str]) -> str:
+        self.xadd_attempts += 1
+        if self.fail_xadd_before_write > 0:
+            self.fail_xadd_before_write -= 1
+            raise ConnectionError("redis xadd unavailable")
+        self._sequence += 1
+        entry_id = f"{self._sequence}-0"
+        self.streams.setdefault(stream, []).append((entry_id, dict(fields)))
+        self.ops.append(("xadd", stream))
+        if self.fail_xadd_after_write > 0:
+            self.fail_xadd_after_write -= 1
+            raise ConnectionError("redis xadd response lost")
+        return entry_id
+
+    def xrange(
+        self,
+        stream: str,
+        min: str = "-",
+        max: str = "+",
+    ) -> list[tuple[str, dict[str, str]]]:
+        return [
+            (entry_id, dict(fields))
+            for entry_id, fields in self.streams.get(stream, [])
+        ]
+
+    def xdel(self, stream: str, *entry_ids: str) -> int:
+        ids = set(entry_ids)
+        entries = self.streams.get(stream, [])
+        remaining = [
+            (entry_id, fields)
+            for entry_id, fields in entries
+            if entry_id not in ids
+        ]
+        deleted = len(entries) - len(remaining)
+        self.streams[stream] = remaining
+        for entry_id in entry_ids:
+            self.ops.append(("xdel", f"{stream}:{entry_id}"))
+        return deleted
+
+
+@pytest.fixture
+def fake_redis_client() -> FakeRedisClient:
+    return FakeRedisClient()
 
 
 @pytest.fixture

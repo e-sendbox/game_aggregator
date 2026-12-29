@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,12 +19,13 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func
 
 from src.clients.kafka import KafkaClient, load_kafka_config
-from src.db import Database
+from src.clients.redis import RedisConfig
 from src.models import Analysis, Comment, Game, GameParam, Letsplay, Platform, PlatformRelation, Research, ResearchesLetsplay
-from src.processors.site_researcher import SiteResearcher
 from src.services.consumer_service import ConsumerService
 from src.services.events_service import EventsService
+from src.services.run_registry import RunRegistry
 from src.utils.scheduler import Scheduler
+from web.context import WebContext
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "config.yaml")
@@ -56,7 +60,6 @@ class EventBroadcaster:
             queue.put_nowait(event)
 
 
-broadcaster = EventBroadcaster()
 activity_broadcaster = EventBroadcaster()
 
 _scheduler: Scheduler | None = None
@@ -64,10 +67,10 @@ _consumer_service: ConsumerService | None = None
 
 
 def _write_runtime_error(message: str) -> None:
-    site = _site
-    if site is not None:
+    ctx = _web_context
+    if ctx is not None:
         try:
-            site.rl.write_error_file(message)
+            ctx.rl.write_error_file(message)
             return
         except Exception:
             pass
@@ -155,7 +158,6 @@ def _activity_status(config: dict | None = None) -> dict:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _scheduler
-    broadcaster.bind_loop(asyncio.get_running_loop())
     activity_broadcaster.bind_loop(asyncio.get_running_loop())
     config = _load_config()
     _start_kafka_consumer(config)
@@ -167,8 +169,8 @@ async def lifespan(app: FastAPI):
     if _scheduler is not None:
         _scheduler.stop()
     _stop_kafka_consumer()
-    if _site is not None:
-        _site.rl.close()
+    if _web_context is not None:
+        _web_context.close()
 
 
 app = FastAPI(title="Metacritic Research", lifespan=lifespan)
@@ -198,9 +200,8 @@ def _static_ver() -> str:
 
 templates.env.globals["static_ver"] = _static_ver
 
-_site: SiteResearcher | None = None
-_run_lock = threading.Lock()
-_current_run: str | None = None
+_web_context: WebContext | None = None
+_run_registry: RunRegistry | None = None
 
 
 def _load_config() -> dict:
@@ -208,16 +209,23 @@ def _load_config() -> dict:
         return yaml.safe_load(fh)
 
 
+def _get_run_registry() -> RunRegistry:
+    global _run_registry
+    if _run_registry is None:
+        _run_registry = RunRegistry(RedisConfig.from_app_config(_load_config()))
+    return _run_registry
+
+
 def _save_config(config: dict) -> None:
     with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
         yaml.safe_dump(config, fh, allow_unicode=True, sort_keys=False)
 
 
-def _get_site() -> SiteResearcher:
-    global _site
-    if _site is None:
-        _site = SiteResearcher(_load_config())
-    return _site
+def _get_web_context() -> WebContext:
+    global _web_context
+    if _web_context is None:
+        _web_context = WebContext(_load_config())
+    return _web_context
 
 
 def _score_class(score, score_type: str) -> str:
@@ -253,8 +261,8 @@ def games_list(request: Request, platform: str | None = None, sort: str | None =
                ok: int | None = None, fail: int | None = None, page: int = 1):
     """Список игр с фильтрами через query-параметры (?ids=1,2,3 — похожие игры, ?research=<id> — игры ресерча)."""
     page_size = 48
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         games = session.query(Game).all()
         params = {p.game_id: p for p in session.query(GameParam).all()}
         rels = session.query(PlatformRelation).all()
@@ -355,8 +363,8 @@ def games_list(request: Request, platform: str | None = None, sort: str | None =
 @app.get("/game/{game_id}", response_class=HTMLResponse)
 def game_card(request: Request, game_id: int):
     """Карточка игры."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         game = session.get(Game, game_id)
         if game is None:
             raise HTTPException(status_code=404, detail="Game not found")
@@ -409,9 +417,9 @@ def game_card(request: Request, game_id: int):
         if param and param.letsplay_id:
             letsplay = session.get(Letsplay, param.letsplay_id)
 
-        metacritic_url = site.mc.game_url(game.slug)
-        user_reviews_url = site.mc.review_url(game.slug, "user")
-        critic_reviews_url = site.mc.review_url(game.slug, "critic")
+        metacritic_url = ctx.mc.game_url(game.slug)
+        user_reviews_url = ctx.mc.review_url(game.slug, "user")
+        critic_reviews_url = ctx.mc.review_url(game.slug, "critic")
 
     return templates.TemplateResponse(
         request, "game_card.html",
@@ -472,19 +480,14 @@ def api_save_settings(payload: dict):
     config.setdefault("letsplay", {})["max_age_days"] = letsplay_months * 30
     _save_config(config)
 
-    site = _get_site()
-    site.config.setdefault("research", {})["days_back"] = days_back
-    site.config.setdefault("analyze", {})["limit"] = analyze_limit
-    site.config.setdefault("letsplay", {})["max_age_days"] = letsplay_months * 30
-
     return JSONResponse({"status": "ok", "message": "Настройки сохранены"})
 
 
 def _get_last_research_at() -> str | None:
     """Дата и время последнего сегодняшнего ресерча (UTC), если есть."""
-    site = _get_site()
+    ctx = _get_web_context()
     today = datetime.now(timezone.utc).date()
-    with site.db.session() as session:
+    with ctx.db.session() as session:
         research = session.query(Research).order_by(Research.started_at.desc()).first()
         if research is not None and research.started_at.date() == today:
             return research.started_at.strftime("%Y-%m-%d %H:%M")
@@ -543,8 +546,8 @@ async def api_activity_stream():
 @app.get("/api/bell")
 def api_bell():
     """Индикатор: количество непросмотренных ЗАВЕРШЁННЫХ ресерчей (ended_at IS NOT NULL, people_processed=false)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         count = session.query(Research).filter(
             Research.ended_at.isnot(None),
             Research.people_processed.is_(False),
@@ -555,8 +558,8 @@ def api_bell():
 @app.get("/api/bell-letsplay")
 def api_bell_letsplay():
     """Индикатор: количество непросмотренных researches_letsplay (people_processed=false)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         count = session.query(ResearchesLetsplay).filter(ResearchesLetsplay.people_processed.is_(False)).count()
     return JSONResponse({"count": count})
 
@@ -564,8 +567,8 @@ def api_bell_letsplay():
 @app.get("/api/researches-letsplay")
 def api_researches_letsplay():
     """Список researches_letsplay (обратный порядок: от настоящего к прошлому)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         rows = session.query(ResearchesLetsplay).order_by(ResearchesLetsplay.id.desc()).all()
         result = []
         for r in rows:
@@ -593,8 +596,8 @@ def api_researches_letsplay():
 @app.post("/api/researches-letsplay/{research_id}/processed")
 def api_research_letsplay_processed(research_id: int):
     """Отметить researches_letsplay обработанным (people_processed=true)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         research = session.get(ResearchesLetsplay, research_id)
         if research is None:
             raise HTTPException(status_code=404, detail="Research not found")
@@ -606,8 +609,8 @@ def api_research_letsplay_processed(research_id: int):
 @app.get("/api/researches")
 def api_researches():
     """Список ЗАВЕРШЁННЫХ ресерчей (ended_at IS NOT NULL, обратный порядок: от настоящего к прошлому)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         rows = session.query(Research).filter(Research.ended_at.isnot(None)).order_by(Research.id.desc()).all()
         return JSONResponse([
             {
@@ -624,8 +627,8 @@ def api_researches():
 @app.post("/api/researches/{research_id}/processed")
 def api_research_processed(research_id: int):
     """Отметить ресерч обработанным (people_processed=true)."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         research = session.get(Research, research_id)
         if research is None:
             raise HTTPException(status_code=404, detail="Research not found")
@@ -634,115 +637,185 @@ def api_research_processed(research_id: int):
     return JSONResponse({"status": "ok"})
 
 
+def _build_worker_command(
+    run_type: str,
+    trigger: str,
+    *,
+    reset: bool = False,
+    game_ids: list[int] | None = None,
+) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "research_worker",
+        "--type",
+        run_type,
+        "--trigger",
+        trigger,
+    ]
+    if run_type == "research" and reset:
+        command.append("--reset")
+    if run_type == "letsplay":
+        command.extend(["--game-ids", json.dumps(game_ids or [])])
+    return command
+
+
+def _stop_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _reap_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait()
+    except Exception:
+        pass
+
+
+def _start_worker(
+    run_type: str,
+    trigger: str,
+    *,
+    reset: bool = False,
+    game_ids: list[int] | None = None,
+) -> tuple[bool, dict | None]:
+    """Запускает воркер, если в Redis нет активной записи research:run."""
+    registry = _get_run_registry()
+    active = registry.get_active()
+    if active is not None:
+        return False, active
+    claimed = registry.claim(run_type)
+    if claimed is None:
+        return False, registry.get_active()
+    command = _build_worker_command(
+        run_type,
+        trigger,
+        reset=reset,
+        game_ids=game_ids,
+    )
+    try:
+        proc = subprocess.Popen(command)
+    except Exception:
+        try:
+            registry.delete(claimed.get("pid"), run_type=run_type)
+        except Exception:
+            pass
+        raise
+    try:
+        record = registry.set_pid(proc.pid, run_type)
+    except Exception:
+        _stop_process(proc)
+        for pid in (claimed.get("pid"), proc.pid):
+            try:
+                registry.delete(pid, run_type=run_type)
+            except Exception:
+                pass
+        raise
+    exit_code = proc.poll()
+    if exit_code is not None:
+        try:
+            registry.delete(proc.pid, run_type=run_type)
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"research_worker exited before PID registration (code={exit_code})"
+        )
+    threading.Thread(target=_reap_process, args=(proc,), daemon=True).start()
+    return True, record
+
+
 @app.post("/api/run")
 def api_run(payload: dict | None = None):
-    """Принудительный запуск обхода (в фоне). mode=check — обычный запуск; mode=reset — удалить ресерчи за сегодня и запустить заново."""
+    """Принудительный запуск ресерча; reset=true — перед обычным запуском обнулить день."""
     payload = payload or {}
-    mode = payload.get("mode") or "check"
-    if _run_lock.locked():
-        return JSONResponse({"status": "busy", "message": "Обход уже выполняется"})
-    site = _get_site()
-    site.rl.emit_event(
-        "run.requested",
-        stage="web",
-        message=f"Запрошен запуск обхода ({mode})",
-        data={"mode": mode, "trigger": "web"},
-    )
-    if mode == "reset":
-        with site.db.session() as session:
-            deleted = site.db.delete_today_researches(session, datetime.now(timezone.utc).date())
-        site.rl.info(f"api/run reset: deleted_today_researches={deleted}")
-        site.rl.emit_event(
-            "run.reset",
-            stage="web",
-            message=f"Обнуление дня: удалено ресерчей {deleted}",
-            metrics={"deleted_researches": deleted},
-            data={"mode": "reset"},
-        )
-    threading.Thread(target=_run_all_steps, daemon=True).start()
-    return JSONResponse({"status": "started", "message": "Обход запущен"})
+    reset = bool(payload.get("reset", False))
+    try:
+        started, record = _start_worker("research", "принудительно", reset=reset)
+    except Exception as exc:
+        _write_runtime_error(f"api/run start failed: {exc}")
+        return JSONResponse({}, status_code=500)
+    if not started:
+        return JSONResponse({}, status_code=409)
+    return JSONResponse({"pid": record["pid"], "type": record["type"]})
 
 
-@app.get("/api/run/status")
-def api_run_status():
-    """Статус выполнения: busy=true пока процесс идёт, process — имя запущенного процесса."""
-    return JSONResponse({"busy": _run_lock.locked(), "process": _current_run})
-
-
-@app.get("/api/events")
-async def api_events():
-    """SSE: события запуска/завершения процессов. При подключении сразу шлёт текущее состояние."""
-    queue = broadcaster.subscribe()
-
-    async def event_stream():
-        try:
-            yield f"data: {json.dumps({'busy': _run_lock.locked(), 'process': _current_run})}\n\n"
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=15)
-                    yield f"data: {json.dumps(event)}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": heartbeat\n\n"
-        finally:
-            broadcaster.unsubscribe(queue)
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-
-def _set_current_run(name: str | None) -> None:
-    """Ставит имя запущенного процесса и публикует событие SSE."""
-    global _current_run
-    _current_run = name
-    broadcaster.publish({"busy": name is not None, "process": name})
-
-
-def _run_all_steps(trigger: str = "принудительно") -> None:
-    """Запускает все шаги последовательно."""
-    with _run_lock:
-        _set_current_run("Поиск обновлений")
-        site = _get_site()
-        try:
-            site.research_new_game(trigger)
-            site.research_upd_game(trigger)
-        except Exception as exc:
-            site.rl.error(f"web run all steps failed: {exc}")
-        finally:
-            _set_current_run(None)
+@app.get("/api/run/active")
+def api_run_active():
+    """Текущая активная запись research:run для блокировки кнопок по expires_at."""
+    now = time.time()
+    record = _get_run_registry().get_active(now=now)
+    if record is None:
+        return JSONResponse({
+            "pid": None,
+            "type": None,
+            "expires_at": None,
+            "now": now,
+        })
+    return JSONResponse({
+        "pid": record.get("pid"),
+        "type": record.get("type"),
+        "expires_at": record.get("expires_at"),
+        "now": now,
+    })
 
 
 def _scheduled_run() -> None:
-    """Запуск ресерча по расписанию (шаг 15). Факт попытки — в access.log; процесс — как принудительный."""
-    site = _get_site()
-    if _run_lock.locked():
-        site.rl.info("schedule skip: busy, process=%s" % (_current_run or "unknown"))
-        site.rl.emit_event(
+    """Запуск ресерча по расписанию (шаг 15). Факт попытки — в access.log; пропуск — по активной записи Redis."""
+    try:
+        ctx = _get_web_context()
+    except Exception as exc:
+        _write_runtime_error(f"schedule context init failed: {exc}")
+        return
+    try:
+        started, record = _start_worker("research", "по расписанию")
+    except Exception as exc:
+        ctx.rl.error(f"schedule run failed: {exc}")
+        return
+    if not started:
+        active = record or {}
+        pid = active.get("pid")
+        run_type = active.get("type")
+        message = f"schedule skip: active pid={pid} type={run_type}"
+        ctx.rl.info(message)
+        ctx.rl.emit_event(
             "run.skipped",
             stage="web",
-            status="skipped",
-            message=f"schedule skip: busy, process={_current_run or 'unknown'}",
-            data={"reason": "busy", "process": _current_run or "unknown"},
+            message=message,
+            data={"reason": "active", "pid": pid, "type": run_type},
         )
         return
-    site.rl.info("schedule run: started")
+    ctx.rl.info("schedule run: started")
     cron = _load_config().get("schedule", {}).get("cron", "")
-    site.rl.emit_event(
+    ctx.rl.emit_event(
         "run.scheduled",
         stage="web",
         message="schedule run: started",
         data={"cron": cron},
     )
-    threading.Thread(target=_run_all_steps, args=("по расписанию",), daemon=True).start()
 
 
 @app.get("/api/llm/check")
 def api_llm_check():
     """Проверка соединения с LLM и эмбеддингами без изменения конфига."""
-    site = _get_site()
-    llm_ok, llm_error = site.llm.ping_detailed()
-    embedding_ok, embedding_error = site.embedding.ping_detailed()
+    ctx = _get_web_context()
+    llm_ok, llm_error = ctx.llm.ping_detailed()
+    embedding_ok, embedding_error = ctx.embedding.ping_detailed()
     checks = [
-        {"name": f"LLM: {site.llm.model}", "ok": llm_ok, "message": llm_error},
-        {"name": f"Embeddings: {site.embedding.model}", "ok": embedding_ok, "message": embedding_error},
+        {"name": f"LLM: {ctx.llm.model}", "ok": llm_ok, "message": llm_error},
+        {"name": f"Embeddings: {ctx.embedding.model}", "ok": embedding_ok, "message": embedding_error},
     ]
     status = "ok" if llm_ok and embedding_ok else "error"
     message = "Все соединения доступны" if status == "ok" else "Есть ошибки подключения"
@@ -755,8 +828,8 @@ def api_llm_check():
 @app.get("/api/games")
 def api_games():
     """Список всех игр (id, title), отсортированы по имени."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         rows = session.query(Game).order_by(Game.title).all()
         return JSONResponse([{"id": g.id, "title": g.title} for g in rows])
 
@@ -764,8 +837,8 @@ def api_games():
 @app.get("/api/research-games")
 def api_research_games():
     """Игры последнего ресерча (new_in_research_ids): id, title."""
-    site = _get_site()
-    with site.db.session() as session:
+    ctx = _get_web_context()
+    with ctx.db.session() as session:
         research = session.query(Research).order_by(Research.id.desc()).first()
         if research is None:
             return JSONResponse({"games": [], "message": "Ресерчей нет"})
@@ -776,34 +849,45 @@ def api_research_games():
         return JSONResponse({"games": [{"id": g.id, "title": g.title} for g in games]})
 
 
+def _parse_letsplay_game_ids(payload: dict | None) -> list[int] | None:
+    raw = (payload or {}).get("game_ids")
+    if not isinstance(raw, list) or not raw:
+        return None
+    game_ids: list[int] = []
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        if isinstance(item, int):
+            value = item
+        elif isinstance(item, str) and item.isdigit():
+            value = int(item)
+        else:
+            return None
+        if value <= 0:
+            return None
+        if value not in game_ids:
+            game_ids.append(value)
+    return game_ids or None
+
+
 @app.post("/api/letsplay/run")
-def api_letsplay_run(payload: dict):
-    """Запуск поиска летсплеев для выбранных игр (в фоне)."""
-    game_ids = payload.get("game_ids") or []
-    game_ids = list(dict.fromkeys(int(x) for x in game_ids if str(x).isdigit()))
-    if not game_ids:
-        return JSONResponse({"status": "error", "message": "Не выбрано ни одной игры"})
-    if _run_lock.locked():
-        return JSONResponse({"status": "busy", "message": "Обход уже выполняется"})
-    site = _get_site()
-    site.rl.emit_event(
-        "run.requested",
-        stage="web",
-        message=f"Запрошен поиск летсплеев для {len(game_ids)} игр",
-        data={"mode": "letsplay", "trigger": "web", "game_count": len(game_ids)},
-    )
-    threading.Thread(target=_run_letsplay, args=(game_ids,), daemon=True).start()
-    return JSONResponse({"status": "started", "message": f"Запущено для {len(game_ids)} игр"})
-
-
-def _run_letsplay(game_ids: list[int]) -> None:
-    """Запускает поиск летсплеев для выбранных игр."""
-    with _run_lock:
-        _set_current_run("Поиск летсплеев")
-        site = _get_site()
-        try:
-            site.research_letsplay(game_ids, "принудительно")
-        except Exception as exc:
-            site.rl.error(f"web run letsplay failed: {exc}")
-        finally:
-            _set_current_run(None)
+def api_letsplay_run(payload: dict | None = None):
+    """Запуск поиска летсплеев для выбранных игр в отдельном процессе."""
+    game_ids = _parse_letsplay_game_ids(payload)
+    if game_ids is None:
+        return JSONResponse(
+            {"message": "Не выбрано ни одной игры"},
+            status_code=400,
+        )
+    try:
+        started, record = _start_worker(
+            "letsplay",
+            "принудительно",
+            game_ids=game_ids,
+        )
+    except Exception as exc:
+        _write_runtime_error(f"api/letsplay/run start failed: {exc}")
+        return JSONResponse({}, status_code=500)
+    if not started:
+        return JSONResponse({}, status_code=409)
+    return JSONResponse({"pid": record["pid"], "type": record["type"]})

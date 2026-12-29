@@ -4,8 +4,7 @@ document.addEventListener('DOMContentLoaded', function () {
     loadBellLetsplayBadge();
     // при загрузке страницы проверяем, не идёт ли процесс (кнопки могли быть
     // заблокированы на другой странице)
-    fetchRunStatus();
-    initRunEvents();
+    refreshRunLock();
     initRunModal();
     const bell = document.getElementById('bell');
     if (bell) {
@@ -57,7 +56,7 @@ function initRunModal() {
         if (e.target === modal) modal.classList.remove('open');
     });
 
-    // Подстановка подсказок: окно в опции reset, дата последнего ресерча в опции check
+    // Подстановка подсказок: окно в опции reset, дата последнего ресерча в обычном запуске
     function loadRunHints() {
         fetch('/api/settings')
             .then(function (r) { return r.json(); })
@@ -67,9 +66,9 @@ function initRunModal() {
                     const labels = { '1': 'за сегодня', '2': 'со вчера', '3': 'с позавчера' };
                     resetHint.textContent = labels[data.days_back] || 'за сегодня';
                 }
-                const checkHint = document.getElementById('run-check-hint');
-                if (checkHint) {
-                    checkHint.textContent = data.last_research_at || '(ресерчей сегодня не было)';
+                const researchHint = document.getElementById('run-research-hint');
+                if (researchHint) {
+                    researchHint.textContent = data.last_research_at || '(ресерчей сегодня не было)';
                 }
             })
             .catch(function () {});
@@ -77,18 +76,23 @@ function initRunModal() {
 
     document.getElementById('run-modal-run').addEventListener('click', function () {
         const mode = document.querySelector('input[name="run-mode"]:checked').value;
+        const payload = mode === 'reset' ? { reset: true } : {};
         modal.classList.remove('open');
         fetch('/api/run', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode: mode }),
+            body: JSON.stringify(payload),
         })
-            .then(function (r) { return r.json(); })
-            .then(function (data) {
-                if (data.status === 'started') {
-                    setRunButtonsLocked(true, '«Поиск обновлений»');
+            .then(function (r) {
+                if (r.status === 200) {
+                    refreshRunLock();
+                } else if (r.status === 409) {
+                    alert('Обход уже выполняется');
+                    refreshRunLock();
+                } else if (r.status === 400) {
+                    alert('Некорректный запрос запуска');
                 } else {
-                    alert(data.message);
+                    alert('Ошибка запуска');
                 }
             })
             .catch(function () {
@@ -138,12 +142,16 @@ function initLetsplayModal() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ game_ids: selected }),
         })
-            .then(function (r) { return r.json(); })
-            .then(function (data) {
-                if (data.status === 'started') {
-                    setRunButtonsLocked(true, '«Поиск летсплеев»');
+            .then(function (r) {
+                if (r.status === 200) {
+                    refreshRunLock();
+                } else if (r.status === 400) {
+                    alert('Не выбрано ни одной игры');
+                } else if (r.status === 409) {
+                    alert('Обход уже выполняется');
+                    refreshRunLock();
                 } else {
-                    alert(data.message);
+                    alert('Ошибка запуска');
                 }
             })
             .catch(function () {
@@ -153,12 +161,29 @@ function initLetsplayModal() {
 }
 
 // Блокировка кнопок запуска на время выполнения процесса
-function setRunButtonsLocked(locked, process) {
+let runLockTimer = null;
+let runLockSeq = 0;
+const RUN_LOCK_RETRY_MS = 5000;
+
+function scheduleRunLockCheck(delay) {
+    if (runLockTimer !== null) {
+        clearTimeout(runLockTimer);
+    }
+    runLockTimer = setTimeout(refreshRunLock, delay);
+}
+
+function setRunButtonsLocked(locked, type) {
+    const labels = {
+        research: '«Поиск обновлений»',
+        letsplay: '«Поиск летсплеев»',
+    };
+    const processLabel = labels[type] || 'неизвестный процесс';
+    const hint = locked
+        ? 'действия недоступны, запущен ресерч ' + processLabel + ', дождись окончания'
+        : null;
     const lpBtn = document.getElementById('lp-btn');
     const runBtn = document.getElementById('run-btn');
-    const hint = locked
-        ? 'действия недоступны, запущен ресерч ' + process + ', дождись окончания'
-        : null;    if (lpBtn) {
+    if (lpBtn) {
         lpBtn.disabled = locked;
         lpBtn.title = hint || 'Обновить летсплеи';
     }
@@ -168,35 +193,32 @@ function setRunButtonsLocked(locked, process) {
     }
 }
 
-// Начальное состояние: один быстрый fetch (пока SSE-соединение устанавливается)
-function fetchRunStatus() {
-    fetch('/api/run/status')
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-            setRunButtonsLocked(data.busy, data.process || 'неизвестный процесс');
+// Блокировка кнопок по активной записи research:run и разблокировка по expires_at
+function refreshRunLock() {
+    if (runLockTimer !== null) {
+        clearTimeout(runLockTimer);
+        runLockTimer = null;
+    }
+    const seq = ++runLockSeq;
+    fetch('/api/run/active')
+        .then(function (r) {
+            if (!r.ok) throw new Error('active request failed');
+            return r.json();
         })
-        .catch(function () {});
-}
-
-// SSE: сервер сам пушит события запуска/завершения процесса (без опроса)
-function initRunEvents() {
-    const source = new EventSource('/api/events');
-    source.onmessage = function (e) {
-        try {
-            const data = JSON.parse(e.data);
-            setRunButtonsLocked(data.busy, data.process || 'неизвестный процесс');
-            if (!data.busy) {
-                // процесс завершился → обновить бейджи колокольчиков
-                loadBellBadge();
-                loadBellLetsplayBadge();
-                // финальная подтяжка логов: отбивка могла не успеть записаться
-                setTimeout(function () {
-                    loadLogs(logsActiveTab, true);
-                }, 800);
+        .then(function (data) {
+            if (seq !== runLockSeq) return;
+            if (data.expires_at !== null && data.expires_at > data.now) {
+                setRunButtonsLocked(true, data.type);
+                const delay = Math.min(30000, Math.max(0, (data.expires_at - data.now) * 1000));
+                scheduleRunLockCheck(delay);
+            } else {
+                setRunButtonsLocked(false);
             }
-        } catch (err) {}
-    };
-    // EventSource переподключается сам при обрыве
+        })
+        .catch(function () {
+            if (seq !== runLockSeq) return;
+            scheduleRunLockCheck(RUN_LOCK_RETRY_MS);
+        });
 }
 
 function loadLetsplayModal() {
@@ -634,8 +656,8 @@ function loadLogs(tab, manual) {
         return;
     }
     const runBtn = document.getElementById('run-btn');
-    const busy = runBtn && runBtn.disabled;
-    if (!busy && !manual) return;
+    const locked = runBtn && runBtn.disabled;
+    if (!locked && !manual) return;
     if (logsLoading) return;
     logsLoading = true;
     if (logsViewEl) {
@@ -648,7 +670,7 @@ function loadLogs(tab, manual) {
             const lines = data[tab] || [];
             if (logsViewEl) {
                 logsViewEl.textContent = lines.join('\n') || '(пусто)';
-                if (busy) logsViewEl.scrollTop = logsViewEl.scrollHeight;
+                if (locked) logsViewEl.scrollTop = logsViewEl.scrollHeight;
             }
         })
         .catch(function () {})

@@ -35,6 +35,32 @@ class Research(Base):
     ended_at: Mapped[str | None] = mapped_column(DateTime, nullable=True)
 
 
+class CollectRun(Base):
+    __tablename__ = "collect_runs"
+
+    run_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    research_id: Mapped[int] = mapped_column(Integer, ForeignKey("researches.id"), nullable=False)
+    created_at: Mapped[str] = mapped_column(DateTime, nullable=False)
+
+
+class CollectError(Base):
+    __tablename__ = "collect_errors"
+    __table_args__ = ({"sqlite_autoincrement": True},)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    research_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("researches.id"), nullable=True)
+    source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scope: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    card_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    href: Mapped[str | None] = mapped_column(Text, nullable=True)
+    slug: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(DateTime, nullable=False)
+
+
 class ResearchesLetsplay(Base):
     __tablename__ = "researches_letsplay"
     __table_args__ = ({"sqlite_autoincrement": True},)

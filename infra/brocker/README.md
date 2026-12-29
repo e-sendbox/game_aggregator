@@ -301,7 +301,7 @@ broker:
 ```
 
 Этап 1 не требует включения брокера: приложение работает как раньше. Включение
-`broker.enabled` и отключение `activity.log` — этап 2 плана `plan/DevPlan2.md`.
+`broker.enabled` и отключение `activity.log` — этап 2 плана `plan/02_DevPlan2.md`.
 
 ## Troubleshooting
 

@@ -59,3 +59,11 @@ def test_settings_template_has_no_llm_section():
     assert 'id="letsplay-months"' in text
     assert 'id="telemetry-status"' in text
     assert "activity.log" not in text
+
+
+def test_run_mode_template_uses_research_instead_of_check():
+    """Проверяет: обычный запуск использует значение research, а не check."""
+    text = (TEMPLATES / "base.html").read_text(encoding="utf-8")
+    assert 'name="run-mode" value="research"' in text
+    assert 'name="run-mode" value="reset"' in text
+    assert 'value="check"' not in text

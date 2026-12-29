@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Date, create_engine, delete, func, select
+from sqlalchemy import Date, create_engine, delete, event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.models import Analysis, Base, Comment, Game, GameParam, Letsplay, Platform, PlatformRelation, Research, ResearchesLetsplay
@@ -11,7 +11,21 @@ from src.models import Analysis, Base, Comment, Game, GameParam, Letsplay, Platf
 
 class Database:
     def __init__(self, url: str) -> None:
-        self.engine = create_engine(url, future=True)
+        connect_args = {"timeout": 30.0} if url.startswith("sqlite") else {}
+        self.engine = create_engine(url, future=True, connect_args=connect_args)
+        if self.engine.url.get_backend_name() == "sqlite":
+            database = self.engine.url.database
+            is_file = bool(database) and database != ":memory:"
+
+            @event.listens_for(self.engine, "connect")
+            def _set_sqlite_pragmas(dbapi_connection, connection_record):
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=30000")
+                    if is_file:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    cursor.close()
         self.session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
 
     def init_schema(self) -> None:

@@ -33,3 +33,28 @@ def test_invalid_list_url_raises(config, logger):
     """Битый list_url падает сразу с понятной ошибкой."""
     with pytest.raises(ValueError, match="research.list_url"):
         MetacriticClient(_config_with_url(config, "metacritic.com/browse/game/"), logger)
+
+
+def test_get_slow_uses_request_attempts(config, logger, monkeypatch):
+    import requests
+
+    test_config = {
+        **config,
+        "http": {**config["http"], "request_attempts": 2, "pause_between_requests": 0},
+    }
+    calls: list[str] = []
+
+    def failing_get(url, **kwargs):
+        calls.append(url)
+        raise requests.ConnectionError("network down")
+
+    monkeypatch.setattr("src.clients.metacritic.requests.get", failing_get)
+    client = MetacriticClient(test_config, logger)
+
+    with pytest.raises(RuntimeError, match="failed after 2 attempts"):
+        client.get_slow("https://www.metacritic.com/game/")
+
+    assert calls == [
+        "https://www.metacritic.com/game/",
+        "https://www.metacritic.com/game/",
+    ]
