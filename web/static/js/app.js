@@ -1,3 +1,20 @@
+// CSRF-токен из meta-тега (Basic Auth браузер добавляет к запросам сам)
+function getCsrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? (meta.getAttribute('content') || '') : '';
+}
+
+function apiFetch(url, options) {
+    const opts = Object.assign({}, options || {});
+    const method = (opts.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        const headers = new Headers(opts.headers || {});
+        headers.set('X-CSRF-Token', getCsrfToken());
+        opts.headers = headers;
+    }
+    return fetch(url, opts);
+}
+
 // Общие функции: индикатор непросмотренных ресерчей, кнопка запуска обхода
 document.addEventListener('DOMContentLoaded', function () {
     loadBellBadge();
@@ -78,7 +95,7 @@ function initRunModal() {
         const mode = document.querySelector('input[name="run-mode"]:checked').value;
         const payload = mode === 'reset' ? { reset: true } : {};
         modal.classList.remove('open');
-        fetch('/api/run', {
+        apiFetch('/api/run', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
@@ -137,7 +154,7 @@ function initLetsplayModal() {
         }
         // закрываем попап сразу, до ответа сервера
         modal.classList.remove('open');
-        fetch('/api/letsplay/run', {
+        apiFetch('/api/letsplay/run', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ game_ids: selected }),
@@ -332,7 +349,7 @@ function loadResearches() {
 
 // Отметить ресерч обработанным
 function markProcessed(id) {
-    fetch('/api/researches/' + id + '/processed', { method: 'POST' })
+    apiFetch('/api/researches/' + id + '/processed', { method: 'POST' })
         .then(function (r) { return r.json(); })
         .then(function () {
             loadResearches();
@@ -413,7 +430,7 @@ function loadResearchesLetsplay() {
 }
 
 function markLetsplayProcessed(id) {
-    fetch('/api/researches-letsplay/' + id + '/processed', { method: 'POST' })
+    apiFetch('/api/researches-letsplay/' + id + '/processed', { method: 'POST' })
         .then(function (r) { return r.json(); })
         .then(function () {
             loadResearchesLetsplay();
@@ -688,7 +705,7 @@ document.addEventListener('DOMContentLoaded', function () {
             const daysBack = document.getElementById('days-back').value;
             const analyzeLimit = document.getElementById('analyze-limit').value;
             const letsplayMonths = document.getElementById('letsplay-months').value;
-            fetch('/api/settings', {
+            apiFetch('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({

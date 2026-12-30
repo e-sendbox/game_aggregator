@@ -73,9 +73,16 @@ class EphemeralServer:
 
 
 class UiBrowser:
-    def __init__(self, base_url: str, *, headless: bool = True) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        headless: bool = True,
+        http_credentials: dict[str, str] | None = None,
+    ) -> None:
         self.base_url = base_url
         self.headless = headless
+        self.http_credentials = http_credentials
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
@@ -86,7 +93,10 @@ class UiBrowser:
 
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=self.headless)
-        self._context = self._browser.new_context()
+        context_kwargs: dict[str, Any] = {}
+        if self.http_credentials:
+            context_kwargs["http_credentials"] = self.http_credentials
+        self._context = self._browser.new_context(**context_kwargs)
         self.page = self._context.new_page()
         return self
 

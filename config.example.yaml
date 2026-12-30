@@ -88,6 +88,15 @@ embedding:
 web:
   host: 0.0.0.0
   port: 8000
+  # Авторизация включена всегда. Пароль хранится только как scrypt-хеш:
+  #   python -m web.auth hash
+  # Секрет для CSRF-токена:
+  #   python -m web.auth secret
+  auth:
+    username: admin
+    password_hash: "<scrypt hash: python -m web.auth hash>"
+    realm: "Metacritic Research"
+    csrf_secret: "<python -m web.auth secret>"
 
 logging:
   dir: logs

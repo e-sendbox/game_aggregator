@@ -25,10 +25,26 @@ from src.services.consumer_service import ConsumerService
 from src.services.events_service import EventsService
 from src.services.run_registry import RunRegistry
 from src.utils.scheduler import Scheduler
+from web.auth import (
+    AuthConfigProvider,
+    BasicAuthCsrfMiddleware,
+    csrf_token as make_csrf_token,
+    validate_auth_config,
+)
 from web.context import WebContext
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "config.yaml")
+
+_auth_settings_provider = AuthConfigProvider(lambda: CONFIG_PATH)
+
+
+def _current_csrf_token() -> str:
+    try:
+        settings = _auth_settings_provider.get_settings()
+    except Exception:
+        return ""
+    return make_csrf_token(settings)
 
 
 class EventBroadcaster:
@@ -160,6 +176,7 @@ async def lifespan(app: FastAPI):
     global _scheduler
     activity_broadcaster.bind_loop(asyncio.get_running_loop())
     config = _load_config()
+    validate_auth_config(config)
     _start_kafka_consumer(config)
     schedule = config.get("schedule", {})
     if schedule.get("enabled", False):
@@ -199,6 +216,7 @@ def _static_ver() -> str:
 
 
 templates.env.globals["static_ver"] = _static_ver
+templates.env.globals["csrf_token"] = _current_csrf_token
 
 _web_context: WebContext | None = None
 _run_registry: RunRegistry | None = None
@@ -454,6 +472,19 @@ def settings_page(request: Request):
             "analyze_limit": analyze.get("limit", 100),
             "letsplay_months": max(1, round((letsplay.get("max_age_days", 30) or 30) / 30)),
         },
+    )
+
+
+@app.get("/api/auth/csrf")
+def api_auth_csrf():
+    """CSRF-токен для изменяющих запросов (доступен только после Basic Auth)."""
+    try:
+        settings = _auth_settings_provider.get_settings()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Authentication configuration error") from exc
+    return JSONResponse(
+        {"csrf_token": make_csrf_token(settings)},
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -891,3 +922,8 @@ def api_letsplay_run(payload: dict | None = None):
     if not started:
         return JSONResponse({}, status_code=409)
     return JSONResponse({"pid": record["pid"], "type": record["type"]})
+
+
+# Регистрируем последним: Starlette вставляет middleware в начало user_middleware,
+# поэтому auth становится внешним для статики, /docs, /openapi.json, API и SSE.
+app.add_middleware(BasicAuthCsrfMiddleware, settings_provider=_auth_settings_provider)

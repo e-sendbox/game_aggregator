@@ -39,6 +39,8 @@ from tests.integration.new_game.clients.worker_runner import (
     WorkerRunner,
 )
 from tests.integration.new_game.data.config_factory import (
+    TEST_AUTH_PASSWORD,
+    TEST_AUTH_USERNAME,
     build_new_game_config,
     save_config,
     write_config_file,
@@ -373,7 +375,13 @@ def ui_browser(
     monkeypatch.setattr(app_module, "_web_context", ctx)
     server = EphemeralServer(app_module.app)
     server.start()
-    browser = UiBrowser(server.url).start()
+    browser = UiBrowser(
+        server.url,
+        http_credentials={
+            "username": TEST_AUTH_USERNAME,
+            "password": TEST_AUTH_PASSWORD,
+        },
+    ).start()
     try:
         yield browser
     finally:

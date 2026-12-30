@@ -11,6 +11,7 @@ TEMPLATES = pathlib.Path(__file__).resolve().parents[3] / "web" / "templates"
 def _render_game_card() -> str:
     env = Environment(loader=FileSystemLoader(TEMPLATES))
     env.globals["static_ver"] = lambda: "test"
+    env.globals["csrf_token"] = lambda: "test-token"
     game = SimpleNamespace(
         id=1,
         slug="mirror-game",

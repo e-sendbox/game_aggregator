@@ -41,6 +41,8 @@ python -m playwright install chromium
 cp config.example.yaml config.yaml
 cp .env.example .env
 #    в .env задать свои REDPANDA_*_PASSWORD: они нужны брокеру
+#    в config.yaml → web.auth задать username, password_hash (python -m web.auth hash),
+#    realm и csrf_secret (python -m web.auth secret) — подробности ниже
 
 # 5. Накатить схему базы данных (идемпотентно — безопасно вызывать повторно)
 python setup_db.py
@@ -60,6 +62,27 @@ python main.py
 ```
 
 Сервис поднимется на `http://localhost:8000` (порт и хост в `config.yaml` → `web`).
+Перед запуском заполни секцию `web.auth` в `config.yaml` — см. раздел «Доступ: Basic Auth и CSRF».
+
+### Доступ: Basic Auth и CSRF
+
+Веб-интерфейс, все `/api/*`, SSE, `/docs`, `/openapi.json` и статика закрыты HTTP Basic Auth
+(проверка в ASGI-middleware, отдельный reverse proxy не нужен). Параметры в `config.yaml` → `web.auth`:
+
+- `username` — логин (пример: `admin`);
+- `password_hash` — scrypt-хеш пароля, генерируется командой `python -m web.auth hash` (пароль вводится интерактивно);
+- `realm` — имя realm в системном окне браузера;
+- `csrf_secret` — случайный секрет для CSRF-токена, генерируется командой `python -m web.auth secret`.
+
+Авторизация всегда включена: без валидной секции `web.auth` приложение не запускается.
+При первом открытии страницы браузер показывает системное окно Basic Auth и запоминает креды.
+
+Запросы `POST`/`PUT`/`PATCH`/`DELETE` требуют заголовок `X-CSRF-Token`; браузерный интерфейс берёт
+токен из meta-тега страницы и добавляет его сам. Программно токен доступен через `GET /api/auth/csrf`
+после Basic Auth. Для изменяющих методов также проверяется same-origin `Origin`/`Referer`.
+
+Basic Auth по HTTP передаёт пароль в base64, поэтому наружу сервис публикуется только через HTTPS
+(TLS на uvicorn или внешний HTTPS-балансировщик/платформа).
 
 Брокер телеметрии слушает хост на `localhost:19092` (Kafka API), Admin API — `localhost:9644`,
 Console — `http://localhost:8080` (только при запуске с profile `console`). Kafka CLI доступен
@@ -193,6 +216,7 @@ Gtest/
 │   └── models.py             — SQLAlchemy-модели
 ├── web/
 │   ├── app.py                — FastAPI: роуты, запуск research_worker, /api/run/active, /api/activity/stream, Kafka-консьюмер
+│   ├── auth.py               — Basic Auth/CSRF: scrypt-хеш, ASGI-middleware, CSRF-токен, CLI hash/secret
 │   ├── context.py            — WebContext: лёгкие зависимости веба (БД, логи/телеметрия, URL Metacritic, LLM-клиенты)
 │   ├── templates/            — Jinja2: base, games_list, game_card, settings (статус телеметрии)
 │   └── static/               — CSS/JS/иконки (тёмная тема, форматирование LLM-текстов)
