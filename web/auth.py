@@ -29,6 +29,10 @@ _SALT_BYTES = 16
 _HASH_BYTES = 32
 _MIN_CSRF_SECRET_LEN = 32
 _CSRF_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_PUBLIC_DOCS_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_PUBLIC_DOCS_PATHS = frozenset(
+    {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
+)
 
 
 class AuthConfigError(ValueError):
@@ -278,6 +282,12 @@ def _origin_allowed(headers: Headers) -> bool:
     return True
 
 
+def _is_public_docs_request(method: str, path: str) -> bool:
+    if method not in _PUBLIC_DOCS_METHODS:
+        return False
+    return path.rstrip("/") in _PUBLIC_DOCS_PATHS
+
+
 async def _send_json(
     send: Send,
     status_code: int,
@@ -320,6 +330,12 @@ class BasicAuthCsrfMiddleware:
             await _send_json(send, 503, {"detail": "Authentication configuration error"})
             return
 
+        method = str(scope.get("method", "")).upper()
+        path = str(scope.get("path", ""))
+        if _is_public_docs_request(method, path):
+            await self.app(scope, receive, send)
+            return
+
         headers = Headers(scope=scope)
         credentials = parse_basic_header(headers.get("authorization"))
         authenticated = False
@@ -340,7 +356,6 @@ class BasicAuthCsrfMiddleware:
             )
             return
 
-        method = str(scope.get("method", "")).upper()
         if method in _CSRF_METHODS:
             if not verify_csrf_token(settings, headers.get("x-csrf-token")):
                 await _send_json(send, 403, {"detail": "Invalid CSRF token"})

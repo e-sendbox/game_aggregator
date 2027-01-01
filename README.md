@@ -66,8 +66,10 @@ python main.py
 
 ### Доступ: Basic Auth и CSRF
 
-Веб-интерфейс, все `/api/*`, SSE, `/docs`, `/openapi.json` и статика закрыты HTTP Basic Auth
-(проверка в ASGI-middleware, отдельный reverse proxy не нужен). Параметры в `config.yaml` → `web.auth`:
+Веб-интерфейс, все `/api/*`, SSE и статика закрыты HTTP Basic Auth
+(проверка в ASGI-middleware, отдельный reverse proxy не нужен). Документация `/docs`,
+`/docs/oauth2-redirect`, `/redoc` и `/openapi.json` открыта без пароля.
+Параметры в `config.yaml` → `web.auth`:
 
 - `username` — логин (пример: `admin`);
 - `password_hash` — scrypt-хеш пароля, генерируется командой `python -m web.auth hash` (пароль вводится интерактивно);
