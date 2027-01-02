@@ -1,6 +1,6 @@
-# Данные и логи
-data/
-logs/
+# Данные и логи (только корневые каталоги; tests/**/data должны отслеживаться)
+/data/
+/logs/
 *.db
 
 # Кэши Python/pytest
@@ -14,10 +14,10 @@ qase.lock
 .idea/
 
 # Локальный конфиг: может содержать ключ Ollama (вводится через веб-настройки)
-config.yaml
-opencode.json
-.opencode/
-.env
+/config.yaml
+/opencode.json
+/.opencode/
+/.env
 
 # Локальная копия Kafka CLI: используем официальный образ apache/kafka в kafka-cli
 infra/brocker/kafka/

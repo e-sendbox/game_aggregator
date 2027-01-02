@@ -41,7 +41,7 @@ letsplay:
   pause_between_requests: 5  # пауза между играми при обходе летсплеев (сек)
 
 broker:
-  enabled: false           # включить, чтобы публиковать телеметрию в Redpanda
+  enabled: true            # телеметрия в Redpanda включена; нужны REDPANDA_* в .env
   bootstrap_servers: localhost:19092   # external listener из docker-compose.yml
   client_id: metacritic-research
   consumer_group: metacritic-live-log
